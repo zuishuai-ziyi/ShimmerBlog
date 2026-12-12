@@ -276,12 +276,47 @@ async function main() {
   const adminView = await aReq('GET', '/settings', { token: adminToken });
   check('后台可见 4 个 passkey 键', ['passkey_enabled', 'passkey_rp_id', 'passkey_max_per_user', 'passkey_require_uv'].every((k) => k in (adminView.data?.settings ?? {})));
 
+  console.log('\n== 生产 origin 形态回归（v0.4.1 修复） ==');
+  // v0.4.0 缺陷：expectedOrigins 给无端口 web_origin 追加 https://host:443 形式，
+  // @simplewebauthn 要求 expected origin 满足 new URL(o).origin === o（显式默认端口直接抛 BAD_ARGUMENT）
+  const savedWebOrigin = await getSetting('web_origin', 'http://localhost:5180');
+  const portless = 'https://portless.example';
+
+  // ① 无端口的 https 域名（生产形态，浏览器 clientDataJSON.origin 不带默认端口）
+  await aReq('PUT', '/settings', { token: adminToken, body: { web_origin: portless } });
+  const auth2 = makeAuthenticator();
+  const roP = await post('/passkeys/register/options', {}, token2);
+  check('无端口域名注册选项 200', roP.status === 200 && roP.data?.options?.rp?.id === 'portless.example', `${roP.status} ${JSON.stringify(roP.data?.options?.rp ?? {})}`);
+  const credP = auth2.makeCredential({ challenge: roP.data.options.challenge, rpId: 'portless.example', origin: portless });
+  const rvP = await post('/passkeys/register/verify', { credential: credP, name: '无端口' }, token2);
+  check('无端口域名注册验证 200', rvP.status === 200 && rvP.data?.passkey?.id > 0, `${rvP.status} ${rvP.data?.error ?? ''}`);
+  const loP = await post('/passkey/options', { email: MAIL });
+  const cP = auth2.makeAssertion({ challenge: loP.data.options.challenge, rpId: 'portless.example', origin: portless, userHandle, counter: 1 });
+  const lvP = await post('/passkey/verify', { credential: cP, email: MAIL });
+  check('无端口域名登录 200', lvP.status === 200 && lvP.data?.token, `${lvP.status} ${lvP.data?.error ?? ''}`);
+
+  // ② 误配显式 :443 的 web_origin（应规范化后仍校验通过，rp.id 取 hostname 不含端口）
+  await aReq('PUT', '/settings', { token: adminToken, body: { web_origin: 'https://portless.example:443' } });
+  const auth3 = makeAuthenticator();
+  const roE = await post('/passkeys/register/options', {}, token2);
+  check(':443 误配注册选项 200 且 rp.id 无端口', roE.status === 200 && roE.data?.options?.rp?.id === 'portless.example', `${roE.status} ${JSON.stringify(roE.data?.options?.rp ?? {})}`);
+  const credE = auth3.makeCredential({ challenge: roE.data.options.challenge, rpId: 'portless.example', origin: portless });
+  const rvE = await post('/passkeys/register/verify', { credential: credE, name: '误配443' }, token2);
+  check(':443 误配注册验证 200', rvE.status === 200 && rvE.data?.passkey?.id > 0, `${rvE.status} ${rvE.data?.error ?? ''}`);
+  const loE = await post('/passkey/options', { email: MAIL });
+  const cE = auth3.makeAssertion({ challenge: loE.data.options.challenge, rpId: 'portless.example', origin: portless, userHandle, counter: 1 });
+  const lvE = await post('/passkey/verify', { credential: cE, email: MAIL });
+  check(':443 误配登录 200', lvE.status === 200 && lvE.data?.token, `${lvE.status} ${lvE.data?.error ?? ''}`);
+
+  // 恢复 web_origin（务必走 API，settings 有缓存）
+  await aReq('PUT', '/settings', { token: adminToken, body: { web_origin: savedWebOrigin } });
+
   console.log('\n== 清理 ==');
   await pool.query('DELETE FROM users WHERE id = ?', [userId]);
   const [leftover] = await pool.query('SELECT COUNT(*) AS c FROM user_passkeys WHERE user_id = ?', [userId]);
   check('用户删除后密钥级联清除', Number(leftover[0].c) === 0, String(leftover[0].c));
   // 经后台 API 复位（settings 有缓存，直写 DB 不失效）
-  await aReq('PUT', '/settings', { token: adminToken, body: { passkey_enabled: '0', passkey_max_per_user: '5' } });
+  await aReq('PUT', '/settings', { token: adminToken, body: { passkey_enabled: '0', passkey_max_per_user: '5', web_origin: savedWebOrigin } });
   await setSetting('passkey_max_per_user', '5');
   const siteEnd = await req('GET', `${BASE}/site`);
   check('开关已复位 passkeyEnabled=false', siteEnd.data?.passkeyEnabled === false);

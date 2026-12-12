@@ -60,20 +60,21 @@ export function credentialIdHash(credentialId) {
   return crypto.createHash('sha256').update(String(credentialId ?? '')).digest('hex');
 }
 
-/** RP origin 列表：web_origin 本身 + 同 host 显式端口形式（localhost 调试时 5180/3010 都能过） */
+/**
+ * RP origin 列表：web_origin 规范化后的 origin。
+ * 校验端要求 expected origin 满足 new URL(origin).origin === origin（ASCII、无尾斜杠、
+ * 不带显式默认端口，否则 @simplewebauthn 直接抛 BAD_ARGUMENT）。用 URL 规范化后，
+ * https://host 与误配的 https://host:443 都会收敛成 https://host，浏览器侧也会省略默认端口。
+ */
 async function expectedOrigins() {
   const origin = await webOrigin();
-  const origins = [origin];
+  const origins = [];
   try {
-    const u = new URL(origin);
-    // 生产域名（443/80）额外允许显式端口号形式，兼容反代时误配的 https://host:443
-    if (u.port === '' || u.port === '443' || u.port === '80') {
-      origins.push(`${u.protocol}//${u.hostname}:${u.protocol === 'https:' ? 443 : 80}`);
-    }
+    origins.push(new URL(origin).origin);
   } catch {
-    /* web_origin 非法时按原样只传一个 */
+    origins.push(String(origin).replace(/\/+$/, ''));
   }
-  return origins;
+  return [...new Set(origins)];
 }
 
 /** db 行 → 前端/管理端可见的密钥信息（不含公钥原始数据） */
