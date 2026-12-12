@@ -209,6 +209,61 @@
         </div>
         <p class="field-hint">绑定后可用对应第三方账号一键登录；解绑前请确保仍有密码或其他第三方可登录。</p>
 
+        <!-- 通行密钥（WebAuthn）管理：站点开启后才显示；与第三方绑定同一套行风格 -->
+        <div v-if="site.info.passkeyEnabled" class="passkey-block">
+          <div class="passkey-head">
+            <span class="passkey-title">通行密钥</span>
+            <button class="btn-ghost" type="button" :disabled="passkeyRegBusy" @click="startPasskeyRegister">
+              {{ passkeyRegBusy ? '调起密钥中…' : '添加通行密钥' }}
+            </button>
+          </div>
+          <div v-for="k in passkeys" :key="k.id" class="bind-row passkey-row">
+            <template v-if="renamingId === k.id">
+              <input
+                v-model="renameDraft"
+                class="passkey-rename"
+                maxlength="100"
+                placeholder="给这把密钥起个名字"
+                @keyup.enter="confirmRename(k)"
+                @keyup.esc="cancelRename"
+              />
+              <button class="btn-ghost" type="button" :disabled="renamingBusy" @click="confirmRename(k)">
+                {{ renamingBusy ? '保存中…' : '保存' }}
+              </button>
+              <button class="btn-ghost" type="button" @click="cancelRename">取消</button>
+            </template>
+            <template v-else>
+              <span class="bind-name passkey-name">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4L2 18Z" />
+                </svg>
+                {{ k.name || '未命名密钥' }}
+              </span>
+              <span class="passkey-meta">
+                <span :class="['bind-state', k.backedUp ? 'on' : 'off']">
+                  {{ passkeyDeviceLabel(k) }}
+                </span>
+                <span class="passkey-time">添加于 {{ formatDateTime(k.createdAt) }}</span>
+              </span>
+              <button class="btn-ghost" type="button" :disabled="passkeyRegBusy" @click="startRename(k)">重命名</button>
+              <button
+                class="btn-ghost danger"
+                type="button"
+                :disabled="removingPasskeyId === k.id"
+                @click="removePasskey(k)"
+              >
+                {{ removingPasskeyId === k.id ? '删除中…' : '删除' }}
+              </button>
+            </template>
+          </div>
+          <p v-if="passkeysLoaded && !passkeys.length" class="field-hint">
+            尚未绑定通行密钥：添加后可用指纹 / 面容 / 硬件密钥免密登录本站。
+          </p>
+          <p v-if="passkeysLoaded && passkeys.length" class="field-hint">
+            可绑定多把密钥（备用指纹、备用手机等）；删除前请确保仍保留至少一种登录方式。
+          </p>
+        </div>
+
         <!-- 账户卡提示：改密结果与第三方绑定结果共用同一处提示，避免提示显示在用户看不到的卡片里 -->
         <p v-if="bindError" class="error-tip">{{ bindError }}</p>
         <p v-if="accountNotice || bindNotice" class="notice">{{ accountNotice || bindNotice }}</p>
@@ -264,6 +319,7 @@ import CaptchaDialog from '../components/CaptchaDialog.vue';
 import ChangePasswordDialog from '../components/ChangePasswordDialog.vue';
 import OauthIcon from '../components/OauthIcon.vue';
 import { formatDateTime } from '../utils/format';
+import { toCreationOptions, credentialToJSON } from '../utils/base64url';
 import { pendingStatusLabel, rejectedStatusLabel } from '../utils/review';
 import type { Article, ArticleBrief, ArticleReview, ReviewState } from '../types';
 import type { User } from '../stores/auth';
@@ -890,6 +946,137 @@ async function unbind(p: OAuthProvider) {
   }
 }
 
+/* ---------- 通行密钥（WebAuthn）管理 ---------- */
+
+/** GET /auth/passkeys 返回的密钥行（服务端已裁剪，不含公钥原始数据） */
+interface PasskeyRow {
+  id: number;
+  name: string;
+  transports: string[];
+  deviceType: string;
+  backedUp: boolean;
+  counter: number;
+  lastUsedAt: string | null;
+  createdAt: string;
+}
+
+const passkeys = ref<PasskeyRow[]>([]);
+const passkeysLoaded = ref(false);
+const passkeyRegBusy = ref(false);
+const removingPasskeyId = ref(0);
+const renamingId = ref(0);
+const renameDraft = ref('');
+const renamingBusy = ref(false);
+
+/** 设备类型徽标：multiDevice+backedUp=已同步（绿），其余=单设备（灰） */
+function passkeyDeviceLabel(k: PasskeyRow) {
+  if (k.deviceType === 'multiDevice') return k.backedUp ? '已同步' : '可同步';
+  return '单设备';
+}
+
+/** 站点开启通行密钥且进入个人设置页时拉取列表（静默，失败不打扰） */
+async function loadPasskeys() {
+  if (!site.info.passkeyEnabled) return;
+  try {
+    const { data } = await http.get<{ passkeys: PasskeyRow[] }>('/auth/passkeys');
+    passkeys.value = data.passkeys ?? [];
+  } catch {
+    /* 列表拉不到就保持空态；操作时后端会再给出明确错误 */
+  } finally {
+    passkeysLoaded.value = true;
+  }
+}
+
+watch(
+  () => [site.info.passkeyEnabled, tab.value] as const,
+  ([on, t]) => {
+    if (on && t === 'profile' && !passkeysLoaded.value) void loadPasskeys();
+  },
+  { immediate: true }
+);
+
+/** 添加通行密钥：取选项 → 调起浏览器注册 → 验证入库（提示位与第三方绑定共用） */
+async function startPasskeyRegister() {
+  if (passkeyRegBusy.value) return;
+  passkeyRegBusy.value = true;
+  bindError.value = '';
+  bindNotice.value = '';
+  accountNotice.value = '';
+  try {
+    const { data } = await http.post<{ options: Parameters<typeof toCreationOptions>[0] }>(
+      '/auth/passkeys/register/options'
+    );
+    const cred = (await navigator.credentials.create({
+      publicKey: toCreationOptions(data.options),
+    })) as PublicKeyCredential;
+    const { data: result } = await http.post<{ passkey: PasskeyRow; passkeys: PasskeyRow[] }>(
+      '/auth/passkeys/register/verify',
+      { credential: credentialToJSON(cred), name: '' }
+    );
+    passkeys.value = result.passkeys ?? [];
+    // 新密钥未命名：直接进入重命名态，引导用户起个可辨认的名字
+    if (result.passkey) {
+      renamingId.value = result.passkey.id;
+      renameDraft.value = result.passkey.name || '';
+    }
+    bindNotice.value = '通行密钥已添加';
+  } catch (e) {
+    const name = (e as DOMException)?.name;
+    if (name === 'NotAllowedError' || name === 'AbortError') {
+      bindError.value = ''; // 用户主动取消，不打扰
+    } else {
+      bindError.value = errMsg(e);
+    }
+  } finally {
+    passkeyRegBusy.value = false;
+  }
+}
+
+function startRename(k: PasskeyRow) {
+  renamingId.value = k.id;
+  renameDraft.value = k.name || '';
+}
+
+function cancelRename() {
+  renamingId.value = 0;
+  renameDraft.value = '';
+}
+
+async function confirmRename(k: PasskeyRow) {
+  if (renamingBusy.value || renamingId.value !== k.id) return;
+  renamingBusy.value = true;
+  bindError.value = '';
+  try {
+    const { data } = await http.put<{ passkeys: PasskeyRow[] }>(`/auth/passkeys/${k.id}`, {
+      name: renameDraft.value.trim(),
+    });
+    passkeys.value = data.passkeys ?? [];
+    cancelRename();
+  } catch (e) {
+    bindError.value = errMsg(e);
+  } finally {
+    renamingBusy.value = false;
+  }
+}
+
+async function removePasskey(k: PasskeyRow) {
+  if (removingPasskeyId.value) return;
+  // 与解绑第三方同语义：删完必须仍能登录；后端会拒最后一个登录方式，前端再确认一次意图
+  if (!window.confirm(`删除「${k.name || '未命名密钥'}」后，将无法用这把密钥登录，确定删除？`)) return;
+  removingPasskeyId.value = k.id;
+  bindError.value = '';
+  bindNotice.value = '';
+  try {
+    const { data } = await http.delete<{ passkeys: PasskeyRow[] }>(`/auth/passkeys/${k.id}`);
+    passkeys.value = data.passkeys ?? [];
+    bindNotice.value = '已删除通行密钥';
+  } catch (e) {
+    bindError.value = errMsg(e);
+  } finally {
+    removingPasskeyId.value = 0;
+  }
+}
+
 onMounted(async () => {
   if (!auth.ready) await auth.fetchMe();
   await loadMine();
@@ -1423,6 +1610,58 @@ onMounted(async () => {
 .bind-row + .bind-row {
   /* 同上：--border 前台未定义，直接写实值 */
   border-top: 1px dashed rgba(255, 255, 255, 0.1);
+}
+
+/* 通行密钥区块：与第三方绑定同卡，但有小标题行与独立的行内布局 */
+.passkey-block {
+  margin-top: 14px;
+}
+
+.passkey-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 4px;
+}
+
+.passkey-title {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.passkey-row {
+  flex-wrap: wrap;
+}
+
+.passkey-name {
+  min-width: 0;
+}
+
+.passkey-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+}
+
+.passkey-time {
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.passkey-rename {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 12px;
+  font-size: 14px;
+  color: var(--text);
+  background: var(--fill);
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  outline: none;
+}
+.passkey-rename:focus {
+  border-color: var(--accent, #7aa2f4);
 }
 .bind-name {
   display: inline-flex;

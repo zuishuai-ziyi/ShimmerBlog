@@ -16,6 +16,7 @@ import {
 } from '../services/review.js';
 import { runAIReview } from '../services/ai-review.js';
 import { sendTestEmail } from '../services/mailer.js';
+import { getUserPasskeys } from '../services/passkey.js';
 import { setReviewerNotifyPrefs, reviewerNotifyOf } from '../services/notify.js';
 import { captchaGuard, captchaConfig } from '../services/captcha.js';
 import { imageUpload } from '../uploads.js';
@@ -251,6 +252,37 @@ adminRouter.delete('/users/:id', adminRequired, async (req, res, next) => {
   }
 });
 
+/* ---------- 用户通行密钥管理（管理员查看 / 强制撤销） ---------- */
+
+/** GET /users/:id/passkeys — 指定用户的通行密钥列表 */
+adminRouter.get('/users/:id/passkeys', adminRequired, async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: '参数不正确' });
+    const [rows] = await pool.query('SELECT id FROM users WHERE id = ? LIMIT 1', [id]);
+    if (!rows[0]) return res.status(404).json({ error: '用户不存在' });
+    res.json({ passkeys: await getUserPasskeys(id) });
+  } catch (e) {
+    next(e);
+  }
+});
+
+/** DELETE /users/:id/passkeys/:pid — 强制撤销指定用户的某个密钥（管理员不受理「最后一个登录方式」限制） */
+adminRouter.delete('/users/:id/passkeys/:pid', adminRequired, async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const pid = Number(req.params.pid);
+    if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(pid) || pid <= 0) {
+      return res.status(400).json({ error: '参数不正确' });
+    }
+    const [result] = await pool.query('DELETE FROM user_passkeys WHERE id = ? AND user_id = ?', [pid, id]);
+    if (result.affectedRows === 0) return res.status(404).json({ error: '通行密钥不存在' });
+    res.json({ ok: true });
+  } catch (e) {
+    next(e);
+  }
+});
+
 /* ---------- 站点配置（站点信息 / 关于页 / 邮件模板 / SMTP） ---------- */
 adminRouter.get('/settings', adminRequired, async (_req, res, next) => {
   try {
@@ -462,6 +494,29 @@ adminRouter.put('/settings', adminRequired, async (req, res, next) => {
         if (!Number.isFinite(n)) return res.status(400).json({ error: '头像下载参数必须为整数' });
         body[key] = String(Math.min(max, Math.max(min, n)));
       }
+    }
+    /* ---- 通行密钥（WebAuthn）设置 ---- */
+    if (typeof body.passkey_enabled === 'boolean') body.passkey_enabled = body.passkey_enabled ? '1' : '0';
+    if (body.passkey_rp_id !== undefined) {
+      // RP ID：空 = 自动取站点地址主机名；非空必须是合法域名（不带协议/路径）
+      const rp = String(body.passkey_rp_id ?? '').trim().toLowerCase();
+      if (rp && !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(rp)) {
+        return res.status(400).json({ error: '通行密钥 RP 域名格式不正确（应为不带协议的域名，如 blog.example.com）' });
+      }
+      if (rp.length > 191) return res.status(400).json({ error: '通行密钥 RP 域名过长' });
+      body.passkey_rp_id = rp;
+    }
+    if (body.passkey_max_per_user !== undefined) {
+      const n = parseInt(body.passkey_max_per_user, 10);
+      if (!Number.isFinite(n)) return res.status(400).json({ error: '通行密钥上限必须为整数' });
+      body.passkey_max_per_user = String(Math.min(20, Math.max(1, n)));
+    }
+    if (body.passkey_require_uv !== undefined) {
+      const uv = String(body.passkey_require_uv ?? '').trim();
+      if (!['preferred', 'required'].includes(uv)) {
+        return res.status(400).json({ error: '通行密钥验证档位仅支持 preferred / required' });
+      }
+      body.passkey_require_uv = uv;
     }
     const r = await setSettings(body);
     const smtp = await smtpConfig();

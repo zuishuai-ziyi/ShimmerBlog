@@ -17,7 +17,14 @@
           <form v-if="mode !== 'forgot'" :key="mode" @submit.prevent="submit">
             <div class="field">
               <label>邮箱</label>
-              <input v-model.trim="form.email" type="email" placeholder="you@example.com" autocomplete="email" required />
+              <!-- webauthn：支持通行密钥自动填充（conditional UI，需用户主动聚焦邮箱框才会触发） -->
+              <input
+                v-model.trim="form.email"
+                type="email"
+                placeholder="you@example.com"
+                autocomplete="email username webauthn"
+                required
+              />
             </div>
 
             <div class="field">
@@ -104,6 +111,19 @@
         </Transition>
       </div>
 
+      <!-- 通行密钥登录：无需密码，点按钮调起系统密钥选择（填写了邮箱则精确匹配该账号） -->
+      <div v-if="site.info.passkeyEnabled && mode === 'login'" class="third">
+        <div class="sep"><span>或使用通行密钥</span></div>
+        <button type="button" class="btn-passkey" :disabled="passkeyBusy" @click="passkeyLogin()">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4L2 18Z" />
+            <circle cx="16.5" cy="7.5" r=".5" fill="currentColor" />
+          </svg>
+          {{ passkeyBusy ? '调起密钥中…' : '使用通行密钥登录' }}
+        </button>
+        <p class="passkey-hint">无需输密码，用指纹 / 面容 / 硬件密钥验证身份</p>
+      </div>
+
       <!-- 第三方登录：按后端下发的已启用 provider 动态渲染（github / google / 其他 OAuth2） -->
       <div v-if="site.info.oauthProviders.length > 0 && mode !== 'forgot'" class="third">
         <div class="sep"><span>或使用以下方式继续</span></div>
@@ -133,6 +153,12 @@ import { useSiteStore } from '../stores/site';
 import { usePaneSwap } from '../utils/usePaneSwap';
 import CaptchaDialog from '../components/CaptchaDialog.vue';
 import OauthIcon from '../components/OauthIcon.vue';
+import {
+  toRequestOptions,
+  credentialToJSON,
+  conditionalMediationAvailable,
+  type CredentialJSON,
+} from '../utils/base64url';
 
 const router = useRouter();
 const route = useRoute();
@@ -298,8 +324,89 @@ async function submitReset() {
 
 onBeforeUnmount(() => {
   if (timer) clearInterval(timer);
+  conditionalAbort?.abort();
   window.removeEventListener('resize', updateSlider);
 });
+
+/* ---------- 通行密钥（WebAuthn）登录 ---------- */
+
+const passkeyBusy = ref(false);
+/** conditional UI 的静默请求控制器：点按钮登录时先取消它，避免两次调起冲突 */
+let conditionalAbort: AbortController | null = null;
+
+/** 按钮登录：填了邮箱 → 精确匹配该账号；没填 → usernameless（浏览器列出本站已存密钥） */
+async function passkeyLogin() {
+  if (passkeyBusy.value || mode.value !== 'login') return;
+  passkeyBusy.value = true;
+  error.value = '';
+  notice.value = '';
+  conditionalAbort?.abort();
+  conditionalAbort = null;
+  try {
+    const email = form.email || undefined;
+    const { data } = await http.post<{ options: Parameters<typeof toRequestOptions>[0] }>('/auth/passkey/options', { email });
+    const cred = (await navigator.credentials.get({
+      publicKey: toRequestOptions(data.options),
+    })) as PublicKeyCredential;
+    const credential = credentialToJSON(cred);
+    await verifyPasskey(credential, email);
+  } catch (e) {
+    handlePasskeyError(e);
+  } finally {
+    passkeyBusy.value = false;
+  }
+}
+
+/** conditional UI（邮箱框自动填充）：页面就绪后预取选项静默挂起，用户选中后自动登录 */
+async function armConditionalPasskey() {
+  if (!(await conditionalMediationAvailable())) return;
+  try {
+    const { data } = await http.post<{ options: Parameters<typeof toRequestOptions>[0] }>('/auth/passkey/options', {});
+    conditionalAbort = new AbortController();
+    const cred = (await navigator.credentials.get({
+      mediation: 'conditional',
+      publicKey: toRequestOptions(data.options),
+      signal: conditionalAbort.signal,
+    })) as PublicKeyCredential;
+    if (!conditionalAbort) return; // 已被按钮登录取代
+    conditionalAbort = null;
+    passkeyBusy.value = true;
+    // conditional 选中后密钥已属于某账号，不再带 email 做精确匹配限制
+    await verifyPasskey(credentialToJSON(cred), undefined);
+  } catch (e) {
+    // AbortError：被按钮登录主动取消；NotAllowedError：用户未选中/浏览器回收 — 都静默退出
+  } finally {
+    passkeyBusy.value = false;
+  }
+}
+
+/** 断言验证 → 登录成功写入 token 跳转 */
+async function verifyPasskey(credential: CredentialJSON, email?: string) {
+  const { data } = await http.post<{ token: string }>('/auth/passkey/verify', { credential, email });
+  await auth.setToken(data.token);
+  router.replace(redirect.value);
+}
+
+/** 用户主动取消（NotAllowedError）不报错，其余展示后端/浏览器错误 */
+function handlePasskeyError(e: unknown) {
+  const name = (e as DOMException)?.name;
+  if (name === 'NotAllowedError' || name === 'AbortError') return;
+  error.value = errMsg(e);
+}
+
+// 站点信息加载后（或开关变化）重新挂 conditional UI；开关关闭则取消挂起请求
+watch(
+  () => site.info.passkeyEnabled,
+  (on) => {
+    if (on && mode.value === 'login') {
+      void armConditionalPasskey();
+    } else {
+      conditionalAbort?.abort();
+      conditionalAbort = null;
+    }
+  },
+  { immediate: true }
+);
 
 // ===== 页签指示条滑动 =====
 const tabsEl = ref<HTMLElement | null>(null);
@@ -483,6 +590,40 @@ onMounted(() => {
 
 .btn-third + .btn-third {
   margin-top: 10px;
+}
+
+/* 通行密钥登录按钮：与第三方按钮同宽同风格，措辞与图标区分 */
+.btn-passkey {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  width: 100%;
+  padding: 11px 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: #ffffff;
+  background: var(--fill);
+  border: 1px solid var(--glass-border);
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.2s;
+}
+
+.btn-passkey:hover:not(:disabled) {
+  background: var(--fill-hover);
+}
+
+.btn-passkey:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.passkey-hint {
+  margin-top: 10px;
+  text-align: center;
+  color: var(--text-dim);
+  font-size: 12px;
 }
 
 /* 与其他页面卡片完全统一：同一套玻璃蓝底色/描边/圆角（全局已无模糊） */

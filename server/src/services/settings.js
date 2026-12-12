@@ -171,6 +171,12 @@ const DEFAULTS = {
   // ai / human 段的 on_approve / on_reject 决定该阶段通过或拒绝后的去向：
   // 'next' 进入下一阶段，'final_approve' / 'final_reject' 直接终审。
   review_flow: '{"enabled":false,"stages":["ai","human"],"ai":{"on_approve":"next","on_reject":"next"},"human":{"on_approve":"final_approve","on_reject":"final_reject"}}',
+  // 通行密钥（WebAuthn）登录：总开关；rp_id 为 Relying Party 域名（留空自动取 web_origin 主机名）；
+  // max_per_user 每用户可绑定密钥数上限；require_uv 用户验证档位 preferred/required（required 强制指纹/PIN）
+  passkey_enabled: '0',
+  passkey_rp_id: '',
+  passkey_max_per_user: '5',
+  passkey_require_uv: 'preferred',
   // AI 初审接口配置（OpenAI 兼容）：base_url 到 /v1 为止；thinking 非 'off' 时按 reasoning_effort 下发
   review_ai: '{"base_url":"https://api.openai.com/v1","api_key":"","model":"gpt-4o-mini","thinking":"off","temperature":0.2,"timeout_seconds":60,"strictness":"standard","custom_prompt":""}',
 };
@@ -575,6 +581,37 @@ export async function mailTemplate(kind, vars = {}) {
 }
 
 /** 对外公开的站点信息（不含密钥） */
+/** 通行密钥总开关（登录页是否展示通行密钥登录入口） */
+export async function passkeyEnabled() {
+  return (await getSetting('passkey_enabled')) === '1';
+}
+
+/**
+ * 通行密钥 Relying Party ID（即注册域名的注册域，等于或为 web_origin 的子域）。
+ * 后台可覆盖；留空时自动取 web_origin 的主机名（localhost 下为本机调试域名）。
+ */
+export async function passkeyRpId() {
+  const configured = String(await getSetting('passkey_rp_id')).trim();
+  if (configured) return configured;
+  const origin = await webOrigin();
+  try {
+    return new URL(origin).hostname;
+  } catch {
+    return 'localhost';
+  }
+}
+
+/** 每用户可绑定的通行密钥上限（1–20，非法值回退默认 5） */
+export async function passkeyMaxPerUser() {
+  const n = parseInt(String(await getSetting('passkey_max_per_user')), 10);
+  return Number.isFinite(n) ? Math.min(Math.max(n, 1), 20) : 5;
+}
+
+/** 通行密钥用户验证档位：required 强制生物识别/PIN，preferred 优先（默认） */
+export async function passkeyRequireUv() {
+  return (await getSetting('passkey_require_uv')) === 'required' ? 'required' : 'preferred';
+}
+
 export async function publicSiteInfo() {
   const all = await getAllSettings();
   // 已启用的 provider（按 sort_order、id 排序）：只下发 slug / name / type，不含任何密钥
@@ -614,6 +651,8 @@ export async function publicSiteInfo() {
     captchaTianaiTypes: tianaiCaptchaTypes(all.captcha_tianai_types),
     captchaGocaptchaTypes: gocaptchaCaptchaTypes(all.captcha_gocaptcha_types),
     recaptchaSiteKey: captchaProviderOf(all) === 'recaptcha' ? all.recaptcha_site_key || '' : '',
+    // 通行密钥登录是否开放（后台总开关）
+    passkeyEnabled: all.passkey_enabled === '1',
     // 外站跳转白名单（数组）：解析后的域名条目；前端命中则直接放行跳转，不弹确认气泡
     externalLinkWhitelist: normalizeExternalLinkWhitelist(all.external_link_whitelist),
   };

@@ -33,6 +33,7 @@
           <button :class="{ on: tab === 'site' }" @click="tab = 'site'">站点</button>
           <button :class="{ on: tab === 'mail' }" @click="tab = 'mail'">邮件</button>
           <button :class="{ on: tab === 'oauth' }" @click="tab = 'oauth'">SSO 登录</button>
+          <button :class="{ on: tab === 'passkey' }" @click="tab = 'passkey'">通行密钥</button>
           <button :class="{ on: tab === 'users' }" @click="tab = 'users'">用户</button>
           <button :class="{ on: tab === 'articles' }" @click="tab = 'articles'">文章</button>
           <button :class="{ on: tab === 'review' }" @click="tab = 'review'">审核</button>
@@ -295,6 +296,39 @@
             </div>
           </section>
 
+          <!-- ============ 通行密钥 ============ -->
+          <section v-if="tab === 'passkey'" class="pane">
+            <div class="card">
+              <h2>通行密钥登录（WebAuthn）</h2>
+              <p class="hint">允许用户在登录页用指纹 / 面容 / PIN / 安全密钥等通行密钥登录，并在「控制台 → 账户设置」中绑定与管理。需用户浏览器支持 WebAuthn（Chrome / Edge / Safari / Firefox 近年版本均可）；生产环境必须 HTTPS，本机 localhost 开发可用。</p>
+              <label class="row check"><input type="checkbox" v-model="passkeyEnabledBool" /><span>启用通行密钥登录</span></label>
+              <label class="row"><span>RP 域名</span><input v-model.trim="passkeyForm.passkey_rp_id" placeholder="留空自动取站点地址主机名" autocomplete="off" /></label>
+              <p class="hint">Relaying Party 域名（不含协议与端口），必须与用户访问站点的域名一致。只在单一域名下访问时留空即可（自动取「站点设置 → 站点地址」的主机名）；换域名后需同步修改，旧密钥在新域名下将无法使用。</p>
+              <label class="row"><span>每用户密钥上限</span><input v-model.trim="passkeyForm.passkey_max_per_user" type="number" min="1" max="20" /></label>
+              <p class="hint">每位用户最多可同时绑定的通行密钥数量（1–20，默认 5），超出需先删除旧的。</p>
+              <label class="row">
+                <span>本机验证（UV）</span>
+                <select v-model="passkeyForm.passkey_require_uv">
+                  <option value="preferred">preferred（推荐）</option>
+                  <option value="required">required（更严格）</option>
+                </select>
+              </label>
+              <p class="hint">required 强制每次使用密钥时都做指纹 / PIN 等本机验证（设备被他人拿到也无法滥用，但个别旧设备不支持）；preferred 尽量验证但不强制。</p>
+            </div>
+
+            <div class="card">
+              <h2>用户密钥管理</h2>
+              <p class="hint">在「用户」标签页点击某用户行内的「通行密钥」按钮，可查看其绑定的密钥并强制撤销（如设备丢失）。用户本人可在控制台「账户设置」中自行绑定 / 重命名 / 删除。用户注销时其密钥随账号一并删除。</p>
+            </div>
+
+            <div class="ops">
+              <button class="primary" :disabled="saving" @click="savePasskeySettings">
+                {{ saving ? '保存中…' : '保存通行密钥设置' }}
+              </button>
+              <span v-if="flash" class="flash">{{ flash }}</span>
+            </div>
+          </section>
+
           <!-- ============ 用户 ============ -->
           <section v-if="tab === 'users'" class="pane">
             <div class="card">
@@ -344,6 +378,7 @@
                       <td class="row-ops">
                         <a class="ghost sm" :href="`/space/${u.id}`" target="_blank">空间</a>
                         <button class="ghost sm" @click="openEdit(u)">编辑</button>
+                        <button class="ghost sm" @click="openUserPasskeys(u)">通行密钥</button>
                         <button class="ghost sm danger" @click="removeUser(u)">删除</button>
                       </td>
                     </tr>
@@ -646,6 +681,36 @@
       </div>
     </div>
 
+    <!-- 用户通行密钥弹层 -->
+    <div v-if="userPasskeyOpen" class="modal-mask" @click.self="userPasskeyOpen = false">
+      <div class="modal wide">
+        <h3>通行密钥：{{ userPasskeyTarget?.name }}</h3>
+        <p class="hint">共 {{ userPasskeys.length }} 把。撤销后该用户需用其他方式登录（可随时重新绑定）。</p>
+        <div v-if="userPasskeys.length" class="tbl-wrap">
+          <table class="tbl">
+            <thead>
+              <tr><th>名称</th><th>类型</th><th>上次使用</th><th>添加时间</th><th></th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="k in userPasskeys" :key="k.id">
+                <td>{{ k.name || '（未命名）' }}</td>
+                <td><span class="dim">{{ passkeyDeviceLabel(k) }}</span></td>
+                <td class="dim">{{ k.lastUsedAt ? fmtDateTime(k.lastUsedAt) : '从未使用' }}</td>
+                <td class="dim">{{ fmtDateTime(k.createdAt) }}</td>
+                <td class="row-ops">
+                  <button class="ghost sm danger" :disabled="userPasskeyBusy" @click="revokeUserPasskey(k)">撤销</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p v-else class="hint">{{ userPasskeyBusy ? '读取中…' : '该用户未绑定通行密钥。' }}</p>
+        <div class="modal-ops">
+          <button class="ghost" @click="userPasskeyOpen = false">关闭</button>
+        </div>
+      </div>
+    </div>
+
     <!-- 测试 AI 审核弹层 -->
     <div v-if="aiTestOpen" class="modal-mask" @click.self="aiTestOpen = false">
       <div class="modal wide">
@@ -801,7 +866,7 @@ const admin = useAdminStore();
 // 已有本地令牌时先进入「验证中」态，避免过期令牌先渲染后台内容再跳回登录门
 const booting = ref(!!admin.token && !admin.checked);
 
-type Tab = 'site' | 'mail' | 'oauth' | 'users' | 'articles' | 'review';
+type Tab = 'site' | 'mail' | 'oauth' | 'passkey' | 'users' | 'articles' | 'review';
 const tab = ref<Tab>('site');
 
 /* ---- 登录门 ---- */
@@ -996,6 +1061,8 @@ function currentSettingValues(): Record<string, string> {
   // smtp_secure 表单里存 '1'/''，勾选框另用布尔量，两处都要纳入比对
   out.smtp_secure = smtpSecureBool.value ? '1' : '0';
   for (const [k, v] of Object.entries(oauthForm)) out[k] = String(v ?? '');
+  for (const [k, v] of Object.entries(passkeyForm)) out[k] = String(v ?? '');
+  out.passkey_enabled = passkeyEnabledBool.value ? '1' : '0';
   for (const [k, v] of Object.entries(captchaForm)) out[k] = String(v ?? '');
   out.captcha_enabled = captchaEnabledBool.value ? '1' : '0';
   // 勾选值排序后比对：v-model 数组的顺序随用户点击而变，排序后才是「同一组选择」
@@ -1070,6 +1137,13 @@ function populateSettings(data: AdminSettingsData) {
     avatar_redirect_hops: s.avatar_redirect_hops ?? '12',
     avatar_timeout_seconds: s.avatar_timeout_seconds ?? '60',
   });
+  // 通行密钥（WebAuthn）：总开关另用布尔量，其余三个键直接入表单
+  Object.assign(passkeyForm, {
+    passkey_rp_id: s.passkey_rp_id ?? '',
+    passkey_max_per_user: s.passkey_max_per_user ?? '5',
+    passkey_require_uv: s.passkey_require_uv === 'required' ? 'required' : 'preferred',
+  });
+  passkeyEnabledBool.value = s.passkey_enabled === '1';
   if (s.web_origin) {
     callbackBase.value = s.web_origin;
     callbackBaseKnown.value = true;
@@ -1137,10 +1211,13 @@ async function saveSettings(keys: string[]): Promise<boolean> {
         (siteForm as Record<string, unknown>)[k] ??
         (mailForm as Record<string, unknown>)[k] ??
         (oauthForm as Record<string, unknown>)[k] ??
+        (passkeyForm as Record<string, unknown>)[k] ??
         (reviewSettingsForm as Record<string, unknown>)[k];
     }
     // 只有本次提交涉及 smtp_secure 时才带上，避免保存审核设置时误改邮件开关
     if (keys.includes('smtp_secure')) body.smtp_secure = smtpSecureBool.value;
+    // 同理：通行密钥总开关也只在本次涉及 passkey_enabled 时才提交
+    if (keys.includes('passkey_enabled')) body.passkey_enabled = passkeyEnabledBool.value;
     const { data } = await adminHttp.put('/admin/settings', body);
     smtpEnabled.value = !!data.smtpEnabled;
     // 外站跳转白名单：服务端保存时会归一化（去空行/去重/只取主机名），
@@ -1172,6 +1249,39 @@ async function saveMailSettings() {
 /** SSO 登录方式改走 oauth_providers 表（/admin/oauth-providers），这里只保存仍属于「站点设置」的键 */
 async function saveOauthSettings() {
   await saveSettings(['oauth_proxy_url', 'avatar_redirect_hops', 'avatar_timeout_seconds']);
+}
+
+/* ---- 通行密钥（WebAuthn）设置 ---- */
+const passkeyForm = reactive({
+  passkey_rp_id: '',
+  passkey_max_per_user: '5',
+  passkey_require_uv: 'preferred' as 'preferred' | 'required',
+});
+const passkeyEnabledBool = ref(false);
+
+/** 保存通行密钥设置：布尔总开关单独拼包（同验证码模式），保存后同步前台 store */
+async function savePasskeySettings() {
+  if (!settingsReady.value) {
+    showFlash('配置尚未加载完成，请刷新页面后再保存');
+    return;
+  }
+  saving.value = true;
+  try {
+    await adminHttp.put('/admin/settings', {
+      passkey_enabled: passkeyEnabledBool.value ? '1' : '0',
+      passkey_rp_id: passkeyForm.passkey_rp_id,
+      passkey_max_per_user: passkeyForm.passkey_max_per_user,
+      passkey_require_uv: passkeyForm.passkey_require_uv,
+    });
+    // passkeyEnabled 影响登录页按钮与控制台管理区块：同步前台站点 store 立即生效
+    await site.fetch();
+    markSettingsSaved(['passkey_enabled', 'passkey_rp_id', 'passkey_max_per_user', 'passkey_require_uv']);
+    showFlash('✓ 已保存');
+  } catch (e) {
+    showFlash('保存失败：' + errMsg(e));
+  } finally {
+    saving.value = false;
+  }
 }
 
 /* ---- SSO 登录方式（oauth_providers 表） ---- */
@@ -1911,6 +2021,59 @@ const editOpen = ref(false);
 const editTarget = ref<AdminUser | null>(null);
 const editForm = reactive({ name: '', email: '', password: '' });
 const editMsg = ref('');
+
+/* ---- 用户通行密钥（管理员查看 / 强制撤销） ---- */
+interface AdminPasskeyRow {
+  id: number;
+  name: string;
+  transports: string[];
+  deviceType: string;
+  backedUp: boolean;
+  counter: number;
+  lastUsedAt: string | null;
+  createdAt: string;
+}
+const userPasskeyOpen = ref(false);
+const userPasskeyTarget = ref<AdminUser | null>(null);
+const userPasskeys = ref<AdminPasskeyRow[]>([]);
+const userPasskeyBusy = ref(false);
+
+function passkeyDeviceLabel(k: AdminPasskeyRow): string {
+  return k.deviceType === 'multiDevice' ? (k.backedUp ? '已同步' : '可同步') : '单设备';
+}
+
+/** 查看某用户的通行密钥列表（只读 + 强制撤销） */
+async function openUserPasskeys(u: AdminUser) {
+  userPasskeyTarget.value = u;
+  userPasskeys.value = [];
+  userPasskeyBusy.value = true;
+  userPasskeyOpen.value = true;
+  try {
+    const { data } = await adminHttp.get(`/admin/users/${u.id}/passkeys`);
+    userPasskeys.value = data.passkeys ?? [];
+  } catch (e) {
+    userPasskeyOpen.value = false;
+    showFlash('读取通行密钥失败：' + errMsg(e));
+  } finally {
+    userPasskeyBusy.value = false;
+  }
+}
+
+async function revokeUserPasskey(k: AdminPasskeyRow) {
+  const u = userPasskeyTarget.value;
+  if (!u || userPasskeyBusy.value) return;
+  if (!confirm(`确定撤销该用户的通行密钥「${k.name || '未命名'}」？\n撤销后该用户需用其他方式登录。`)) return;
+  userPasskeyBusy.value = true;
+  try {
+    await adminHttp.delete(`/admin/users/${u.id}/passkeys/${k.id}`);
+    userPasskeys.value = userPasskeys.value.filter((x) => x.id !== k.id);
+    showFlash(`✓ 已撤销「${u.name}」的一把通行密钥`);
+  } catch (e) {
+    showFlash('撤销失败：' + errMsg(e));
+  } finally {
+    userPasskeyBusy.value = false;
+  }
+}
 
 function openEdit(u: AdminUser) {
   editTarget.value = u;
@@ -2710,7 +2873,7 @@ const recordsPolling = useSilentPolling(
 const usersPolling = useSilentPolling(
   () => loadUsers(true),
   5000,
-  () => canPoll.value && tab.value === 'users' && !userQuery.value.trim() && !editOpen.value,
+  () => canPoll.value && tab.value === 'users' && !userQuery.value.trim() && !editOpen.value && !userPasskeyOpen.value,
   () => canPoll.value,
 );
 // 文章：5s。跳过：未登录 / 非文章 tab / 搜索框有输入 / 页面隐藏。
@@ -2721,7 +2884,7 @@ const articlesPolling = useSilentPolling(
   () => canPoll.value,
 );
 // 设置类 tab（站点 / 邮件 / 第三方登录）：三个 tab 的表单数据都来自同一份 GET /admin/settings。
-const settingsTabVisible = computed(() => tab.value === 'site' || tab.value === 'mail' || tab.value === 'oauth');
+const settingsTabVisible = computed(() => tab.value === 'site' || tab.value === 'mail' || tab.value === 'oauth' || tab.value === 'passkey');
 // 任意后台弹窗打开中：弹窗期间不回灌表单，避免打断用户正在进行的操作。
 const anyModalOpen = computed(
   () =>
@@ -2732,6 +2895,7 @@ const anyModalOpen = computed(
     emOpen.value ||
     rejectOpen.value ||
     providerOpen.value ||
+    userPasskeyOpen.value ||
     gateCaptchaOpen.value,
 );
 // 设置表单：30s。跳过：未登录 / 非设置类 tab / 有弹窗打开 / 图片上传中 / 页面隐藏。

@@ -139,6 +139,25 @@ CREATE TABLE IF NOT EXISTS user_oauth_accounts (
   UNIQUE KEY uq_provider_uid (provider_slug, provider_user_id),
   KEY idx_user_provider (user_id, provider_slug)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 用户通行密钥（WebAuthn/FIDO2）：一个用户可绑定多个密钥，删除账号级联删除
+-- credential_id 为 base64url 全量文本（最长可达 1KB），唯一索引用 sha256 hex 短哈希规避 utf8mb4 索引长度限制
+CREATE TABLE IF NOT EXISTS user_passkeys (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  user_id BIGINT NOT NULL,
+  credential_id TEXT NOT NULL,
+  credential_id_hash CHAR(64) NOT NULL UNIQUE,
+  public_key TEXT NOT NULL,
+  counter BIGINT NOT NULL DEFAULT 0,
+  transports VARCHAR(200) NOT NULL DEFAULT '',
+  device_type VARCHAR(20) NOT NULL DEFAULT 'singleDevice',
+  backed_up TINYINT(1) NOT NULL DEFAULT 0,
+  name VARCHAR(100) NOT NULL DEFAULT '',
+  last_used_at DATETIME NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_user_passkey (user_id),
+  CONSTRAINT fk_user_passkey_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 `;
 
 /** 已存在的老库补列（CREATE TABLE IF NOT EXISTS 不会迁移已有表） */

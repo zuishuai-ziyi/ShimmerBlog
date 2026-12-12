@@ -86,7 +86,8 @@ cd ../web && npm run dev
 | `captcha_enabled` / `captcha_provider` | 行为验证码开关与服务类型：`captcha_provider` = `gocaptcha`（点选，默认）/ `tianai`（天爱滑块，自建 [tianai-captcha](https://github.com/dromara/tianai-captcha) 服务）/ `recaptcha`（Google reCAPTCHA v2 勾选框，后台可切换） |
 | `captcha_api` / `captcha_id` / `captcha_verify_api` | GoCaptcha：`captcha_api` 为 go-captcha-service 公开地址（前端取题用，如 `https://go-captcha.xiaoziyi.com`）；`captcha_id` 取题实例（默认 `click-default-ch`）；`captcha_verify_api` 可选，后端二次校验地址（留空用服务地址；同机部署可填内网 `http://127.0.0.1:9700` 免依赖公网证书）。tianai 复用 `captcha_api`（服务公开地址如 `https://tianai-captcha.xiaoziyi.com`）与 `captcha_verify_api`（可选二次验证地址，留空用服务地址；同机可填内网 `http://127.0.0.1:21001`）；`captcha_id` 不用 |
 | `recaptcha_site_key` / `recaptcha_secret_key` / `recaptcha_verify_api` | reCAPTCHA v2：`site_key` 前端渲染勾选框；`secret_key` 后端 siteverify 用（后台掩码保存）；`recaptcha_verify_api` 可选校验地址（默认官方国内镜像 `https://recaptcha.net/recaptcha/api/siteverify`，大陆可达） |
-| `web_origin` | 站点地址（第三方登录回调后跳回的前端地址，生产环境改成你的域名）；也用于拼 SSO 回调地址 `{web_origin}/api/auth/{slug}/callback` |
+| `web_origin` | 站点地址（第三方登录回调后跳回的前端地址，生产环境改成你的域名）；也用于拼 SSO 回调地址 `{web_origin}/api/auth/{slug}/callback`，以及通行密钥 RP 域名的推导源 |
+| `passkey_enabled` / `passkey_rp_id` / `passkey_max_per_user` / `passkey_require_uv` | 通行密钥登录：总开关 / RP 域名（留空自动取 `web_origin` 主机名）/ 每用户密钥上限（1–20，默认 5）/ 用户验证档位（`preferred` 或 `required`）；后台「通行密钥」页管理，详见下文「通行密钥登录」 |
 
 - 后台存的值优先于 `.env`；密钥字段读接口只返回掩码（`__KEEP__` 表示保持原值，`__CLEAR__` 表示清空）。
 - **关于页副标题**：后台「站点」页可自定义关于页标题下方的副标题（`about_subtitle`）；留空时使用内置默认「一个会发光的角落」。
@@ -132,6 +133,18 @@ cd ../web && npm run dev
 - **删除即解绑**：删除某种登录方式会级联删除该方式的所有用户绑定（`DELETE /api/admin/oauth-providers/:id`），不可恢复。
 - **旧配置迁移**：首次启动时把 `.env` / 旧站点设置里的 `GITHUB_CLIENT_ID/SECRET`、`GOOGLE_CLIENT_ID/SECRET` 自动迁移成 `github` / `google` 两条 provider（`client_id` 与 `client_secret` 齐全才启用），`users.github_id` / `users.google_id` 的历史绑定回填到 `user_oauth_accounts`；迁移后站点设置不再读写那四个键。
 
+## 通行密钥登录（Passkey / WebAuthn）
+
+主站用户可用指纹 / 面容 / PIN / 安全钥匙等通行密钥登录（审核员与管理员仍走原登录方式）。后台「通行密钥」页开启后，登录页出现「使用通行密钥登录」按钮：
+
+- **两种登录姿势**：不填邮箱直接点按钮（discoverable / usernameless，凭据里已存账号）；或先填邮箱，服务端只放行该邮箱绑定的密钥（精确匹配，邮箱未绑密钥时给出引导）。支持 Chrome / Edge 等的**条件式 UI**（邮箱框自动弹出密钥建议，`autocomplete="username webauthn"`）。
+- **绑定管理**：控制台「账户设置」卡内添加（注册成功立即引导命名）/ 重命名 / 删除；每账号上限 `passkey_max_per_user`（默认 5）。删除最后一种登录方式会被拦截（须保留密码 / 其他密钥 / 第三方绑定之一，与 OAuth 解绑同语义）。
+- **管理员**：用户管理对任意用户「通行密钥」查看并强制撤销（不受最后登录方式限制）。
+- **防重放**：注册/登录 challenge 存服务端内存 150 秒、一次性消费；认证器计数器回退（克隆迹象）拒绝登录；挑战里带 `userHandle` / `email` 一致性校验，防止凭据被挪到别的账号。
+- **登录提醒**：与密码登录一样发登录提醒邮件（已订阅时）。
+- **部署要求**：浏览器 WebAuthn 需要 **HTTPS**（`localhost` 例外）。RP 域名默认取 `web_origin` 主机名（生产 `blog.example.com` → RP ID `blog.example.com`），同 RP ID 的服务可共享凭据；后台可显式指定 `passkey_rp_id`（改为裸 `localhost` 会被拒）。注意 **RP ID 变更后已绑定密钥全部失效**，需重新绑定。
+- **数据表**：`user_passkeys`（凭据 id（sha256 索引去重）/ COSE 公钥 / 计数器 / 设备类型与是否云备份 / 名称 / 上次使用时间）；删除用户级联清除。服务端依赖 `@simplewebauthn/server`（MIT）。
+
 ## API 概览
 
 | 方法 & 路径 | 说明 |
@@ -147,13 +160,16 @@ cd ../web && npm run dev
 | `GET /api/auth/me` · `PUT /api/auth/profile` · `POST /api/auth/avatar` · `POST /api/auth/avatar/refresh-oauth` | 当前用户 / 改名 / 换头像 / 从第三方同步头像（绑定过 GitHub/Google/其他 OAuth2 才可用，`body.provider` 可指定来源，60s 限频） |
 | `PUT /api/auth/password` | 修改/设置密码（15 分钟 5 次；已设密码可验 `currentPassword`，或带邮箱验证码 `code` 免验当前密码（第三方用户首设免验）；带 `code` 时忽略 `currentPassword`：账号未绑定邮箱 400「当前账号未绑定邮箱」，验证码错误/已过期 401「验证码错误或已过期」；`newPassword` 6–100 位，返回 `{ user, message }`） |
 | `GET /api/auth/bind/:slug` · `DELETE /api/auth/oauth/:slug` | 绑定第三方（登录态 302 到授权页，回调仅绑定不登录）/ 解绑（解绑后须仍保留密码或另一第三方可登录）；`:slug` 同上 |
+| `POST /api/auth/passkey/options` · `POST /api/auth/passkey/verify` | 通行密钥登录：生成认证选项（`body.email` 可选，带则精确匹配该邮箱的密钥、不带则 discoverable）→ 提交断言验证，签发 7 天 JWT（响应与 `POST /login` 同形状，发登录提醒邮件；总开关关闭时 503） |
+| `GET /api/auth/passkeys` · `POST /api/auth/passkeys/register/options` · `POST /api/auth/passkeys/register/verify` · `PUT /api/auth/passkeys/:id` · `DELETE /api/auth/passkeys/:id` | 通行密钥管理（登录态）：列表 / 注册选项 / 注册验证（同名密钥已被其他账号占用 409）/ 重命名 / 删除（删除后须保留至少一种登录方式） |
 | `GET /api/articles` | 公开文章列表（分页，置顶优先，按发布时间倒序） |
 | `GET /api/articles/:id` | 文章详情（草稿仅作者或管理员可见） |
 | `GET /api/articles/mine` | 我的文章（含草稿） |
 | `POST /api/articles` · `PUT /api/articles/:id` · `DELETE /api/articles/:id` | 发布 / 编辑 / 删除（作者或管理员） || `POST /api/articles/:id/pin` | 置顶 / 取消置顶（管理员） |
 | `POST /api/articles/upload-image` | 正文插图上传 |
 | `GET /api/admin/users` · `PATCH /api/admin/users/:id` · `DELETE /api/admin/users/:id` | 用户列表 / 禁用启用・权限・名字颜色・改名・改绑邮箱・重置密码 / 删除用户（彻底删除：该用户所有信息清除，文章经外键级联删除，原邮箱可重新注册） |
-| `GET /api/admin/settings` · `PUT /api/admin/settings` | 站点配置读写（含邮件模板与默认值元数据，管理员；第三方登录四个键已迁出，不再读写） |
+| `GET /api/admin/settings` · `PUT /api/admin/settings` | 站点配置读写（含邮件模板与默认值元数据，管理员；第三方登录四个键已迁出，不再读写；通行密钥四键：布尔/域名格式/1–20 clamp/枚举校验） |
+| `GET /api/admin/users/:id/passkeys` · `DELETE /api/admin/users/:id/passkeys/:pid` | 查看任意用户的通行密钥 / 强制撤销（管理员） |
 | `GET /api/admin/oauth-providers` · `POST /api/admin/oauth-providers` · `PUT /api/admin/oauth-providers/:id` · `DELETE /api/admin/oauth-providers/:id` | SSO 登录方式增删改查（`oauth_providers` 表，管理员）：列表含停用项，按 `sort_order`、id 排序；`client_secret` 只返回 `__KEEP__`（已设置）/ `''`（未设置）并另给 `secret_set`；写入时 `__KEEP__`/缺省=不改、`__CLEAR__`=清空；校验失败 400 `{error,message}`、slug 重复 409；删除会级联解绑该方式的所有用户绑定 |
 
 ## 界面实现要点
@@ -175,6 +191,7 @@ node scripts/smoke-articles.mjs   # 24 项：草稿可见性/权限/分页/置�
 node scripts/smoke-admin.mjs      # 76 项：用户管理/扩展操作/删除用户/站点配置/密钥掩码/第三方登录与出站代理与头像下载限制配置/默认用户名颜色/注册开关/邮件模板元数据
 node scripts/e2e-mail-tpl.mjs     # 20 项：邮件模板全自定义（元数据/持久化/渲染/置空回退默认+还原原值，测试用户自清理）
 node scripts/smoke-captcha.mjs    # 48 项：行为验证码三引擎（mock 服务：强验证端点拦截/放行、注册与魔法登录信用制免二次验证、错码兑底拦截、资料修改风控窗口、一 key 一用防重放、服务不可用 502 fail-closed；reCAPTCHA 切换/siteverify/重放/502；tianai 切换/check2 二次验证/重放/502；配置还原）
+node scripts/smoke-passkey.mjs     # 41 项：通行密钥登录（虚拟 ES256 认证器）：开关三态/注册/邮箱精确匹配与 usernameless 登录/挑战一次性/计数器回退/userHandle 防挪用/重命名/管理员查看撤销/删除保护/后台设置校验/用户删除级联
 cd ../web && npm run build        # vue-tsc 类型检查 + 生产构建
 ```
 

@@ -93,6 +93,8 @@ export interface SiteInfo {
   captchaGocaptchaTypes: string[];
   /** 外站跳转白名单（域名数组）：命中的域名点击跳转时不弹「是否前往外站」确认气泡 */
   externalLinkWhitelist: string[];
+  /** 通行密钥（WebAuthn）登录是否开放（后台总开关） */
+  passkeyEnabled: boolean;
 }
 
 export const useSiteStore = defineStore('site', {
@@ -117,6 +119,7 @@ export const useSiteStore = defineStore('site', {
       captchaTianaiTypes: DEFAULT_TIANAI_TYPES.slice(),
       captchaGocaptchaTypes: DEFAULT_GOCAPTCHA_TYPES.slice(),
       externalLinkWhitelist: [] as string[],
+      passkeyEnabled: false,
     } as SiteInfo,
     loaded: false,
   }),
@@ -133,6 +136,8 @@ export const useSiteStore = defineStore('site', {
           captchaGocaptchaTypes: pickTypes(info.captchaGocaptchaTypes, DEFAULT_GOCAPTCHA_TYPES, GOCAPTCHA_TYPE_ALLOWLIST),
           // 外站跳转白名单：归一化（去空/去非法/去重），非法条目丢弃 → 视为未命中 → 照常提示
           externalLinkWhitelist: normalizeWhitelistEntries(info.externalLinkWhitelist),
+          // 通行密钥登录开关：后端未下发（旧版本）时视为 false
+          passkeyEnabled: info.passkeyEnabled === true,
         };
         setSiteName(this.info.title);
       } catch {

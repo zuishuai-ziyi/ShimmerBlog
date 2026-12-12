@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { healthRouter } from './routes/health.js';
 import { authRouter } from './routes/auth.js';
+import { passkeyRouter } from './routes/passkeys.js';
 import { articlesRouter } from './routes/articles.js';
 import { adminRouter } from './routes/admin.js';
 import { reviewRouter } from './routes/review.js';
@@ -34,6 +35,9 @@ export function createApp() {
   app.use('/api', siteRouter);
   app.use('/api/captcha', captchaRouter);
   // 注意：经反代部署时需 app.set('trust proxy', 1)，否则限流按代理 IP 聚合（所有用户共用一个 IP 桶）
+  // 通行密钥路由须在 authRouter 之前挂载：auth.js 末尾的 GET /:slug（OAuth 发起）是通配路由，
+  // 否则 GET /api/auth/passkeys 会被它抢先匹配成 OAuth slug
+  app.use('/api/auth', passkeyRouter);
   app.use('/api/auth', authRouter);
   app.use('/api/articles', articlesRouter);
   app.use('/api/admin', adminRouter);
