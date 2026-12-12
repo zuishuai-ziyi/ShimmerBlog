@@ -111,22 +111,27 @@
         </Transition>
       </div>
 
-      <!-- 通行密钥登录：无需密码，点按钮调起系统密钥选择（填写了邮箱则精确匹配该账号） -->
-      <div v-if="site.info.passkeyEnabled && mode === 'login'" class="third">
-        <div class="sep"><span>或使用通行密钥</span></div>
-        <button type="button" class="btn-passkey" :disabled="passkeyBusy" @click="passkeyLogin()">
+      <!-- 其他登录方式：通行密钥（仅登录模式，排最上）+ 第三方，共用同一栏 -->
+      <div
+        v-if="(mode !== 'forgot' && site.info.oauthProviders.length > 0) || (mode === 'login' && site.info.passkeyEnabled)"
+        class="third"
+      >
+        <div class="sep"><span>或使用以下方式继续</span></div>
+        <!-- 通行密钥：点按钮调起系统密钥选择（填写了邮箱则精确匹配该账号） -->
+        <button
+          v-if="mode === 'login' && site.info.passkeyEnabled"
+          type="button"
+          class="btn-passkey"
+          :disabled="passkeyBusy"
+          @click="passkeyLogin()"
+        >
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4L2 18Z" />
             <circle cx="16.5" cy="7.5" r=".5" fill="currentColor" />
           </svg>
           {{ passkeyBusy ? '调起密钥中…' : '使用通行密钥登录' }}
         </button>
-        <p class="passkey-hint">无需输密码，用指纹 / 面容 / 硬件密钥验证身份</p>
-      </div>
-
-      <!-- 第三方登录：按后端下发的已启用 provider 动态渲染（github / google / 其他 OAuth2） -->
-      <div v-if="site.info.oauthProviders.length > 0 && mode !== 'forgot'" class="third">
-        <div class="sep"><span>或使用以下方式继续</span></div>
+        <!-- 第三方登录：按后端下发的已启用 provider 动态渲染（github / google / 其他 OAuth2） -->
         <a
           v-for="p in site.info.oauthProviders"
           :key="p.slug"
@@ -588,7 +593,8 @@ onMounted(() => {
   background: var(--fill-hover);
 }
 
-.btn-third + .btn-third {
+.btn-third + .btn-third,
+.btn-passkey + .btn-third {
   margin-top: 10px;
 }
 
@@ -617,13 +623,6 @@ onMounted(() => {
 .btn-passkey:disabled {
   opacity: 0.6;
   cursor: default;
-}
-
-.passkey-hint {
-  margin-top: 10px;
-  text-align: center;
-  color: var(--text-dim);
-  font-size: 12px;
 }
 
 /* 与其他页面卡片完全统一：同一套玻璃蓝底色/描边/圆角（全局已无模糊） */
