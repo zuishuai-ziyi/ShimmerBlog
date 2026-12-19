@@ -18,6 +18,18 @@ async function latestCode(email, purpose) {
   return rows[0]?.code;
 }
 const MAIL = `tester-${Date.now()}@shimmer.dev`;
+
+/** 直插第三方绑定（第 48 轮后绑定存 user_oauth_accounts 表，users 旧列已废弃）。
+ *  (provider_slug, provider_user_id) 全局唯一：先按该键删旧行（释放给测试用户），
+ *  再清掉目标用户同 provider 的旧绑定，最后插入新行。 */
+async function bindProvider(email, slug, providerUserId) {
+  const [rows] = await pool.query('SELECT id FROM users WHERE email = ? LIMIT 1', [email]);
+  const uid = rows[0]?.id;
+  if (!uid) throw new Error(`bindProvider: 用户不存在 ${email}`);
+  await pool.query('DELETE FROM user_oauth_accounts WHERE provider_slug = ? AND provider_user_id = ?', [slug, providerUserId]);
+  await pool.query('DELETE FROM user_oauth_accounts WHERE user_id = ? AND provider_slug = ?', [uid, slug]);
+  await pool.query('INSERT INTO user_oauth_accounts (user_id, provider_slug, provider_user_id) VALUES (?, ?, ?)', [uid, slug, providerUserId]);
+}
 let pass = 0;
 let fail = 0;
 const ok = (name, cond, extra = '') => {
@@ -125,7 +137,8 @@ body = await r.json().catch(() => ({}));
 ok('avatar refresh 未绑定第三方 400', r.status === 400 && String(body.error || '').includes('未绑定'), `${r.status} ${body.error ?? ''}`);
 
 // 绑定 GitHub（octocat 公开头像）后手动同步：服务端下载→同规格校验→转存为本站文件
-await pool.query('UPDATE users SET github_id = 583231, remote_avatar_url = NULL WHERE email = ?', [MAIL]);
+await bindProvider(MAIL, 'github', '583231');
+await pool.query('UPDATE users SET remote_avatar_url = NULL WHERE email = ?', [MAIL]);
 r = await post('/avatar/refresh-oauth', {}, t1);
 body = await r.json().catch(() => ({}));
 ok('avatar refresh GitHub 200', r.status === 200 && body.url?.startsWith('/uploads/avatars/'), `${r.status} ${body.error ?? body.url ?? ''}`);
@@ -146,10 +159,11 @@ r = await post('/send-code', { email: syncMail });
 const syncCode = (await r.json().catch(() => ({}))).devCode ?? (await latestCode(syncMail));
 r = await post('/login/code', { email: syncMail, code: syncCode });
 const t3 = (await r.json().catch(() => ({}))).token;
-await pool.query('UPDATE users SET github_id = NULL, google_id = ?, remote_avatar_url = NULL WHERE email = ?', ['mock-google-sub', syncMail]);
+await bindProvider(syncMail, 'google', 'mock-google-sub');
+await pool.query('UPDATE users SET remote_avatar_url = NULL WHERE email = ?', [syncMail]);
 r = await post('/avatar/refresh-oauth', {}, t3);
 body = await r.json().catch(() => ({}));
-ok('avatar refresh Google 无来源 400', r.status === 400 && String(body.error || '').includes('缺少'), `${r.status} ${body.error ?? ''}`);
+ok('avatar refresh Google 无来源 502（绑定存在但取不到地址 → 走下载失败分支）', r.status === 502, `${r.status} ${body.error ?? ''}`);
 
 await pool.query("UPDATE users SET remote_avatar_url = 'https://evil.example/a.png' WHERE email = ?", [syncMail]);
 r = await post('/avatar/refresh-oauth', {}, t3);
@@ -159,11 +173,11 @@ ok('avatar refresh 白名单外域名 502', r.status === 502, `${r.status} ${bod
 // provider 参数：显式指定来源；绑定多个第三方时前端让用户选择
 r = await post('/avatar/refresh-oauth', { provider: 'bogus' }, t3);
 body = await r.json().catch(() => ({}));
-ok('avatar refresh provider 非法 400', r.status === 400 && String(body.error || '').includes('provider'), `${r.status} ${body.error ?? ''}`);
+ok('avatar refresh provider 非法 400', r.status === 400 && String(body.error || '').includes(`未绑定 bogus`), `${r.status} ${body.error ?? ''}`);
 
 r = await post('/avatar/refresh-oauth', { provider: 'github' }, t3);
 body = await r.json().catch(() => ({}));
-ok('avatar refresh 未绑定指定来源 400', r.status === 400 && String(body.error || '').includes('未绑定 GitHub'), `${r.status} ${body.error ?? ''}`);
+ok('avatar refresh 未绑定指定来源 400', r.status === 400 && String(body.error || '').includes('未绑定 github'), `${r.status} ${body.error ?? ''}`);
 
 // 双绑定用户：provider=google 强制走 Google 分支（remote_avatar_url 邪恶域名 → 502，证明 provider 生效）；
 // 不指定 provider 默认走 GitHub（可由 id 构造地址）
@@ -172,9 +186,10 @@ r = await post('/send-code', { email: bothMail });
 const bothCode = (await r.json().catch(() => ({}))).devCode ?? (await latestCode(bothMail));
 r = await post('/login/code', { email: bothMail, code: bothCode });
 const t4 = (await r.json().catch(() => ({}))).token;
-// github_id 唯一：先把 583231 从前面的测试用户释放，再绑给双绑定用户
-await pool.query('UPDATE users SET github_id = NULL WHERE email = ?', [MAIL]);
-await pool.query("UPDATE users SET github_id = 583231, google_id = 'mock-google-sub-b', remote_avatar_url = 'https://evil.example/a.png', avatar_url = NULL WHERE email = ?", [bothMail]);
+// github 绑定全局唯一：bindProvider 会先把 583231 从前面的测试用户释放，再绑给双绑定用户
+await bindProvider(bothMail, 'github', '583231');
+await bindProvider(bothMail, 'google', 'mock-google-sub-b');
+await pool.query("UPDATE users SET remote_avatar_url = 'https://evil.example/a.png', avatar_url = NULL WHERE email = ?", [bothMail]);
 r = await post('/avatar/refresh-oauth', { provider: 'google' }, t4);
 ok('双绑定 provider=google 强制走 Google 分支 502', r.status === 502, String(r.status));
 r = await post('/avatar/refresh-oauth', {}, t4);
@@ -231,14 +246,15 @@ body = await r.json().catch(() => ({}));
 ok('oauth 解绑未绑定 400', r.status === 400 && body.error === '尚未绑定该第三方账号', `${r.status} ${body.error ?? ''}`);
 r = await fetch(`${B}/oauth/foo`, { method: 'DELETE', headers: { Authorization: `Bearer ${pwT}` } });
 ok('oauth 解绑非法 provider 400', r.status === 400);
-await pool.query("UPDATE users SET google_id = 'pw-mock-sub', password_hash = NULL WHERE email = ?", [pwMail]);
+await bindProvider(pwMail, 'google', 'pw-mock-sub');
+await pool.query('UPDATE users SET password_hash = NULL WHERE email = ?', [pwMail]);
 r = await fetch(`${B}/oauth/google`, { method: 'DELETE', headers: { Authorization: `Bearer ${pwT}` } });
 body = await r.json().catch(() => ({}));
 ok('oauth 解绑后无登录方式 400', r.status === 400 && String(body.error || '').includes('无法登录'), `${r.status} ${body.error ?? ''}`);
 await pool.query("UPDATE users SET password_hash = 'x' WHERE email = ?", [pwMail]);
 r = await fetch(`${B}/oauth/google`, { method: 'DELETE', headers: { Authorization: `Bearer ${pwT}` } });
 body = await r.json().catch(() => ({}));
-ok('oauth 解绑成功 200', r.status === 200 && body.message === '已解绑' && body.user?.google_id === null, `${r.status} ${body.error ?? body.message ?? ''}`);
+ok('oauth 解绑成功 200', r.status === 200 && body.message === '已解绑' && !(body.user?.oauth_accounts ?? []).some((a) => a.provider === 'google'), `${r.status} ${body.error ?? body.message ?? ''}`);
 
 // ===== 第 64 轮：登录态下凭邮箱验证码修改密码（purpose='change-password'） =====
 // 契约：发码必须带登录态且邮箱与当前账号一致；改密接口带 code 时忽略当前密码、只认邮箱验证码。

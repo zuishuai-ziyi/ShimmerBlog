@@ -136,7 +136,94 @@ async function main() {
   console.log('\n== 邮件模板（第 36 轮新增） ==');
   const tplSet = await req('GET', '/admin/settings', { token: adminToken });
   const tpls = tplSet.data?.mailTemplates ?? [];
-  check('mailTemplates 三类', tpls.length === 3 && ['code', 'welcome', 'test'].every((k) => tpls.some((t) => t.kind === k)), JSON.stringify(tpls.map((t) => t.kind)));
+  check('mailTemplates 全量八类（三类基础 + 五类通知）', ['code', 'welcome', 'test', 'notify_login', 'notify_review_pending', 'notify_review_approved', 'notify_review_rejected', 'notify_reviewer_new_task'].every((k) => tpls.some((t) => t.kind === k)), JSON.stringify(tpls.map((t) => t.kind)));
+
+  console.log('\n== 数据关联与详情 ==');
+  // 专用用户 + 文章 + 审核记录，验证新增详情接口与列表关联字段（作者可点、互跳的数据源）
+  const linkUser = await registerUser(BASE, { email: `link${rnd()}@test.local`, password: 'secret123', name: '关联测试用户' + rnd() });
+  check('关联测试用户注册 201', linkUser.status === 201, JSON.stringify(linkUser.data));
+  const linkToken = linkUser.data?.token;
+  const linkId = linkUser.data?.user?.id;
+
+  const detail = await req('GET', `/admin/users/${linkId}`, { token: adminToken });
+  check('用户详情 200', detail.status === 200 && detail.data?.user?.id === linkId, JSON.stringify(detail.status));
+  check(
+    '用户详情含 stats 六项',
+    ['articles_total', 'published', 'drafts', 'review_pending', 'review_total', 'passkeys'].every((k) => typeof detail.data?.stats?.[k] === 'number'),
+    JSON.stringify(detail.data?.stats)
+  );
+  check('用户详情 oauth_providers 为数组', Array.isArray(detail.data?.oauth_providers));
+  check('用户详情不含 password_hash', !JSON.stringify(detail.data || {}).includes('password_hash'));
+  const ghostDetail = await req('GET', '/admin/users/99999999', { token: adminToken });
+  check('用户详情不存在 404', ghostDetail.status === 404, String(ghostDetail.status));
+  const uDetailDenied = await req('GET', `/admin/users/${linkId}`, { token: userToken });
+  check('普通用户访问用户详情 401', uDetailDenied.status === 401, String(uDetailDenied.status));
+
+  // 开启人工审核以产生一条 review_record（测完还原原值）
+  const flowBefore = (await req('GET', '/admin/settings', { token: adminToken })).data?.settings?.review_flow;
+  const flowOn = await req('PUT', '/admin/settings', { token: adminToken, body: { review_flow: { enabled: true, stages: ['human'] } } });
+  check('开启人工审核 200', flowOn.status === 200, JSON.stringify(flowOn.data));
+
+  const art = await req('POST', '/articles', { token: linkToken, body: { title: '关联测试文章', summary: '详情抽屉冒烟', content: '# 正文\n内容一', status: 'published' } });
+  check('发文送审 201', art.status === 201, JSON.stringify(art.data));
+  const artId = art.data?.article?.id;
+
+  const artDetail = await req('GET', `/admin/articles/${artId}`, { token: adminToken });
+  check(
+    '文章详情 200 且含全文/作者',
+    artDetail.status === 200 && String(artDetail.data?.article?.content ?? '').includes('内容一') && artDetail.data?.author?.id === linkId,
+    JSON.stringify(artDetail.status)
+  );
+  check(
+    '文章详情草稿/待审状态可见',
+    artDetail.data?.article?.status === 'draft' && artDetail.data?.article?.review_state === 'pending',
+    JSON.stringify(artDetail.data && [artDetail.data.article.status, artDetail.data.article.review_state])
+  );
+  check('文章详情审核流水 ≥1 条', Array.isArray(artDetail.data?.review) && artDetail.data.review.length >= 1, JSON.stringify(artDetail.data?.review?.length));
+  const artGhost = await req('GET', '/admin/articles/99999999', { token: adminToken });
+  check('文章详情不存在 404', artGhost.status === 404, String(artGhost.status));
+
+  const byAuthor = await req('GET', `/admin/articles?author=${linkId}`, { token: adminToken });
+  check(
+    '按作者筛选文章',
+    byAuthor.status === 200 && (byAuthor.data?.total ?? 0) >= 1 && (byAuthor.data?.items ?? []).every((i) => i.author_id === linkId),
+    JSON.stringify(byAuthor.data?.total)
+  );
+  check(
+    '文章列表含作者头像/状态/邮箱字段',
+    (byAuthor.data?.items ?? []).length > 0 && byAuthor.data.items.every((i) => 'author_avatar_url' in i && 'author_status' in i && 'author_email' in i)
+  );
+  const byName = await req('GET', `/admin/articles?q=${encodeURIComponent(linkUser.data?.user?.name)}`, { token: adminToken });
+  check(
+    '按作者昵称搜索文章',
+    byName.status === 200 && (byName.data?.items ?? []).some((i) => i.id === artId),
+    JSON.stringify(byName.data?.total)
+  );
+
+  const stats2 = await req('GET', `/admin/users/${linkId}`, { token: adminToken });
+  check(
+    '用户详情统计更新（1 文 / 1 待审）',
+    stats2.data?.stats?.articles_total === 1 && stats2.data?.stats?.review_pending === 1,
+    JSON.stringify(stats2.data?.stats)
+  );
+
+  const rr = await req('GET', '/admin/review/records?pageSize=5', { token: adminToken });
+  const rrItem = (rr.data?.items ?? [])[0];
+  check(
+    '审核记录含作者色/头像/审核员名字',
+    rr.status === 200 && (!rrItem || ('author_name_color' in rrItem && 'author_avatar_url' in rrItem && 'reviewer_display_name' in rrItem && 'reviewer_username' in rrItem)),
+    JSON.stringify(rrItem && Object.keys(rrItem).filter((k) => k.includes('author') || k.includes('reviewer')))
+  );
+  check('审核记录指向关联测试文章', rrItem?.article_id === artId, JSON.stringify(rrItem && rrItem.article_id));
+
+  // 清理：删文章（作废待审记录）→ 删用户 → 还原审核流程配置（原值缺失时回到默认关闭，避免残留 enabled 污染后续用例）
+  check('删除关联测试文章 200', (await req('DELETE', `/admin/articles/${artId}`, { token: adminToken })).status === 200);
+  check('删除关联测试用户 200', (await req('DELETE', `/admin/users/${linkId}`, { token: adminToken })).status === 200);
+  const flowRestore = await req('PUT', '/admin/settings', {
+    token: adminToken,
+    body: { review_flow: flowBefore === undefined ? { enabled: false, stages: ['ai', 'human'] } : flowBefore },
+  });
+  check('还原审核流程配置 200', flowRestore.status === 200, JSON.stringify(flowRestore.data));
 
   console.log('\n== 站点配置 ==');
   const getSet = await req('GET', '/admin/settings', { token: adminToken });
@@ -144,30 +231,58 @@ async function main() {
   const setObj = getSet.data?.settings || {};
   const before = setObj.site_title;
 
-  // 密钥掩码：写入后只回 __KEEP__，空串不覆盖，__CLEAR__ 才清空
-  await req('PUT', '/admin/settings', { token: adminToken, body: { github_client_secret: 'test-secret-abc' } });
-  const masked = await req('GET', '/admin/settings', { token: adminToken });
-  check('secret 写入后掩码为 __KEEP__', masked.data?.settings?.github_client_secret === '__KEEP__', String(masked.data?.settings?.github_client_secret));
-  await req('PUT', '/admin/settings', { token: adminToken, body: { github_client_secret: '' } });
-  const keptAfterEmpty = await req('GET', '/admin/settings', { token: adminToken });
-  check('空串不覆盖已有 secret', keptAfterEmpty.data?.settings?.github_client_secret === '__KEEP__');
-  await req('PUT', '/admin/settings', { token: adminToken, body: { github_client_secret: '__CLEAR__' } });
-  const cleared = await req('GET', '/admin/settings', { token: adminToken });
-  check('__CLEAR__ 清空 secret', cleared.data?.settings?.github_client_secret === '', String(cleared.data?.settings?.github_client_secret));
+  // OAuth 配置已迁移到 oauth_providers 表（第 48 轮）：旧 settings 键不再回传，防回归
+  check(
+    '旧 oauth settings 键已从 /admin/settings 移除',
+    ['github_client_secret', 'google_client_secret', 'github_client_id', 'google_client_id'].every((k) => !(k in setObj)),
+    JSON.stringify(Object.keys(setObj).filter((k) => k.includes('client')))
+  );
 
-  console.log('\n== 第三方登录配置（第 48 轮） ==');
+  console.log('\n== 第三方登录 provider（oauth_providers 表） ==');
   check('配置返回 githubEnabled/googleEnabled', 'githubEnabled' in getSet.data && 'googleEnabled' in getSet.data);
   check('公开 /site 含 googleEnabled', 'googleEnabled' in (await req('GET', '/site')).data);
-  await req('PUT', '/admin/settings', { token: adminToken, body: { google_client_id: 'test-google-id', google_client_secret: 'test-google-secret' } });
-  const gMasked = await req('GET', '/admin/settings', { token: adminToken });
-  check('google secret 掩码 __KEEP__', gMasked.data?.settings?.google_client_secret === '__KEEP__', String(gMasked.data?.settings?.google_client_secret));
-  check('id+secret 齐后 googleEnabled=true', gMasked.data?.googleEnabled === true);
-  check('公开 /site googleEnabled=true', (await req('GET', '/site')).data?.googleEnabled === true);
-  const gAuth = await fetch(`${BASE}/auth/google`, { redirect: 'manual' });
-  check('已配置后 /auth/google 302 到 Google', gAuth.status === 302 && String(gAuth.headers.get('location') || '').includes('accounts.google.com'), `${gAuth.status} ${gAuth.headers.get('location')}`);
-  await req('PUT', '/admin/settings', { token: adminToken, body: { google_client_id: '', google_client_secret: '__CLEAR__' } });
-  const gCleared = await req('GET', '/admin/settings', { token: adminToken });
-  check('清理后 googleEnabled=false', gCleared.data?.googleEnabled === false, String(gCleared.data?.googleEnabled));
+
+  // provider 增改查：密钥永不回传明文（__KEEP__/secret_set）；更新哨兵 __KEEP__ 保留 / __CLEAR__ 清空
+  const slug = `smoke${rnd()}`;
+  const prov = await req('POST', '/admin/oauth-providers', {
+    token: adminToken,
+    body: { slug, name: '冒烟 Provider', type: 'github', client_id: 'cid-1', client_secret: 'sec-1', enabled: true },
+  });
+  check('新建 provider 200', prov.status === 200 && prov.data?.item?.slug === slug, JSON.stringify(prov.data));
+  const provId = prov.data?.item?.id;
+  check('新建后密钥掩码 __KEEP__ 且 secret_set', prov.data?.item?.client_secret === '__KEEP__' && prov.data?.item?.secret_set === true, JSON.stringify(prov.data?.item?.client_secret));
+
+  const provList = await req('GET', '/admin/oauth-providers', { token: adminToken });
+  check('provider 列表含新建项且密钥不明文', provList.status === 200 && (provList.data?.items ?? []).some((p) => p.id === provId && p.client_secret === '__KEEP__'));
+
+  await req('PUT', `/admin/oauth-providers/${provId}`, { token: adminToken, body: { name: '改名冒烟' } });
+  const kept = await req('GET', '/admin/oauth-providers', { token: adminToken });
+  check('更新缺省 secret 保留原值', (kept.data?.items ?? []).find((p) => p.id === provId)?.secret_set === true);
+  await req('PUT', `/admin/oauth-providers/${provId}`, { token: adminToken, body: { client_secret: '__CLEAR__' } });
+  const clearedP = await req('GET', '/admin/oauth-providers', { token: adminToken });
+  check('__CLEAR__ 清空 provider 密钥', (clearedP.data?.items ?? []).find((p) => p.id === provId)?.secret_set === false);
+  await req('PUT', `/admin/oauth-providers/${provId}`, { token: adminToken, body: { client_secret: 'sec-2' } });
+  const renewP = await req('GET', '/admin/oauth-providers', { token: adminToken });
+  check('新密钥写入后 secret_set 回 true', (renewP.data?.items ?? []).find((p) => p.id === provId)?.secret_set === true);
+  const dupSlug = await req('POST', '/admin/oauth-providers', { token: adminToken, body: { slug, name: '重复', type: 'github', client_id: 'x' } });
+  check('重复 slug 409', dupSlug.status === 409, String(dupSlug.status));
+
+  // google 登录入口：配置 google provider 后 /auth/google 302 到 Google；测后清理
+  const googleExisting = (provList.data?.items ?? []).find((p) => p.slug === 'google');
+  if (!googleExisting) {
+    const gp = await req('POST', '/admin/oauth-providers', {
+      token: adminToken,
+      body: { slug: 'google', name: 'Google', type: 'google', client_id: 'test-google-id', client_secret: 'test-google-secret', enabled: true },
+    });
+    check('临时 google provider 200', gp.status === 200, JSON.stringify(gp.data));
+    const gAuth = await fetch(`${BASE}/auth/google`, { redirect: 'manual' });
+    check('已配置后 /auth/google 302 到 Google', gAuth.status === 302 && String(gAuth.headers.get('location') || '').includes('accounts.google.com'), `${gAuth.status} ${gAuth.headers.get('location')}`);
+    check('清理临时 google provider', (await req('DELETE', `/admin/oauth-providers/${gp.data?.item?.id}`, { token: adminToken })).status === 200);
+  } else {
+    console.log('  （已存在 google provider，跳过 302 探测）');
+  }
+
+  check('删除冒烟 provider 200', (await req('DELETE', `/admin/oauth-providers/${provId}`, { token: adminToken })).status === 200);
 
   // 出站代理（oauth_proxy_url）：保存回读 / 清空 / 未配置时 /auth/google 不受影响
   await req('PUT', '/admin/settings', { token: adminToken, body: { oauth_proxy_url: 'http://127.0.0.1:7890' } });

@@ -173,6 +173,46 @@ adminRouter.get('/users', adminRequired, async (req, res, next) => {
   }
 });
 
+/** GET /users/:id — 用户详情：全量资料 + 写作/审核统计 + 第三方绑定（后台各处点击作者名跳转的数据源） */
+adminRouter.get('/users/:id', adminRequired, async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: '参数不正确' });
+    const [rows] = await pool.query(
+      `SELECT ${ADMIN_SELECT}, remote_avatar_url FROM users WHERE id = ? LIMIT 1`,
+      [id]
+    );
+    if (!rows[0]) return res.status(404).json({ error: '用户不存在' });
+    const user = rows[0];
+    await applyDefaultNameColor([user], 'name_color');
+    const [[stats]] = await pool.query(
+      `SELECT
+         (SELECT COUNT(*) FROM articles WHERE author_id = ?) AS articles_total,
+         (SELECT COUNT(*) FROM articles WHERE author_id = ? AND status = 'published') AS published,
+         (SELECT COUNT(*) FROM articles WHERE author_id = ? AND status = 'draft') AS drafts,
+         (SELECT COUNT(*) FROM review_records WHERE author_id = ? AND status = 'pending') AS review_pending,
+         (SELECT COUNT(*) FROM review_records WHERE author_id = ?) AS review_total,
+         (SELECT COUNT(*) FROM user_passkeys WHERE user_id = ?) AS passkeys`,
+      [id, id, id, id, id, id]
+    );
+    // 第三方绑定关系（user_oauth_accounts 是唯一数据源，users 表旧列已废弃）
+    const [binds] = await pool.query(
+      'SELECT provider_slug, provider_user_id FROM user_oauth_accounts WHERE user_id = ? ORDER BY id ASC',
+      [id]
+    );
+    res.json({
+      user,
+      stats,
+      oauth_providers: binds.map((b) => ({
+        provider: b.provider_slug,
+        provider_user_id: String(b.provider_user_id),
+      })),
+    });
+  } catch (e) {
+    next(e);
+  }
+});
+
 adminRouter.patch('/users/:id', adminRequired, async (req, res, next) => {
   try {
     const id = Number(req.params.id);
@@ -696,19 +736,87 @@ adminRouter.get('/articles', adminRequired, async (req, res, next) => {
     const q = String(req.query.q ?? '').trim();
     const page = Math.max(1, Number(req.query.page ?? 1) || 1);
     const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize ?? 20) || 20));
-    const where = q ? 'WHERE a.title LIKE ?' : '';
-    const args = q ? [`%${q}%`] : [];
-    const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM articles a ${where}`, args);
+    const author = Number(req.query.author ?? 0);
+    const where = [];
+    const args = [];
+    if (q) {
+      // 搜索范围：标题 / 摘要 / 作者昵称（后台找「谁发的那篇」比只搜标题好用）
+      where.push('(a.title LIKE ? OR a.summary LIKE ? OR u.name LIKE ?)');
+      args.push(`%${q}%`, `%${q}%`, `%${q}%`);
+    }
+    if (Number.isInteger(author) && author > 0) {
+      where.push('a.author_id = ?');
+      args.push(author);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const [[{ total }]] = await pool.query(
+      `SELECT COUNT(*) AS total FROM articles a JOIN users u ON a.author_id = u.id ${whereSql}`,
+      args
+    );
     const [rows] = await pool.query(
       `SELECT a.id, a.title, a.summary, a.status, a.review_state, a.pinned, a.published_at, a.created_at, a.updated_at,
-              a.author_id, u.name AS author_name, u.name_color AS author_name_color
-       FROM articles a JOIN users u ON a.author_id = u.id ${where}
+              a.author_id, u.name AS author_name, u.name_color AS author_name_color,
+              u.avatar_url AS author_avatar_url, u.remote_avatar_url AS author_remote_avatar_url,
+              u.status AS author_status, u.email AS author_email
+       FROM articles a JOIN users u ON a.author_id = u.id ${whereSql}
        ORDER BY a.updated_at DESC, a.id DESC
        LIMIT ? OFFSET ?`,
       [...args, pageSize, (page - 1) * pageSize]
     );
     await applyDefaultNameColor(rows);
     res.json({ items: rows, total, page, pageSize });
+  } catch (e) {
+    next(e);
+  }
+});
+
+/** GET /articles/:id — 文章详情：正文全文 + 作者资料 + 审核流水。
+ *  管理员可重任意状态的文章（含草稿——前台 /articles/:id 对草稿仅作者本人可见，后台看草稿只能走这里） */
+adminRouter.get('/articles/:id', adminRequired, async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: '参数不正确' });
+    const [rows] = await pool.query(
+      `SELECT id, author_id, title, summary, content, status, review_state, pinned,
+              published_at, created_at, updated_at
+       FROM articles WHERE id = ? LIMIT 1`,
+      [id]
+    );
+    if (!rows[0]) return res.status(404).json({ error: '文章不存在' });
+    const article = rows[0];
+    const [authors] = await pool.query(
+      `SELECT id, name, name_color, avatar_url, remote_avatar_url, email, status, email_verified, created_at
+       FROM users WHERE id = ? LIMIT 1`,
+      [article.author_id]
+    );
+    const author = authors[0] || null; // 作者被硬删时文章会级联删，理论上不为 null；防御性容错
+    if (author) await applyDefaultNameColor([author], 'name_color');
+    // 审核流水：最新在前；人审阶段把审核员名字一并带出（列表接口里只有裸 reviewer_id）
+    const [records] = await pool.query(
+      `SELECT rr.id, rr.status, rr.stage, rr.stage_index, rr.stages,
+              rr.ai_verdict, rr.ai_reason, rr.ai_model, rr.ai_error,
+              rr.reviewer_id, rv.display_name AS reviewer_display_name, rv.username AS reviewer_username,
+              rr.reject_note, rr.decided_at, rr.created_at
+       FROM review_records rr
+       LEFT JOIN reviewers rv ON rv.id = rr.reviewer_id
+       WHERE rr.article_id = ?
+       ORDER BY rr.id DESC`,
+      [id]
+    );
+    res.json({
+      article,
+      author,
+      review: records.map((r) => {
+        const d = describeRecord(r);
+        return {
+          ...r,
+          stages: parseStages(r.stages),
+          steps: d.steps,
+          current_stage: d.current_stage,
+          current_stage_label: d.current_stage_label,
+        };
+      }),
+    });
   } catch (e) {
     next(e);
   }
@@ -878,20 +986,25 @@ adminRouter.get('/review/records', adminRequired, async (req, res, next) => {
     );
     // 显式列白名单：避免 rr.* 把 MEDIUMTEXT 正文和 ai_raw 整块拉出来（一页 100 条时包体巨大）
     // 正文只给摘要，正文全文由 /api/review/records/:id 单条详情接口提供
+    // 作者信息带颜色/头像（后台可直接点开用户/文章详情）；人审结果带审核员名字
     const [rows] = await pool.query(
       `SELECT rr.id, rr.article_id, rr.author_id, rr.title, rr.summary,
               LEFT(rr.content, 200) AS content, rr.status, rr.stages, rr.stage_index, rr.stage,
               rr.ai_verdict, rr.ai_reason, rr.ai_model, NULL AS ai_raw, rr.ai_error,
-              rr.reviewer_id, rr.reject_note, rr.decided_at, rr.created_at,
-              a.status AS article_status, u.name AS author_name
+              rr.reviewer_id, rv.display_name AS reviewer_display_name, rv.username AS reviewer_username,
+              rr.reject_note, rr.decided_at, rr.created_at,
+              a.status AS article_status, u.name AS author_name, u.name_color AS author_name_color,
+              u.avatar_url AS author_avatar_url, u.remote_avatar_url AS author_remote_avatar_url
        FROM review_records rr
        LEFT JOIN users u ON u.id = rr.author_id
        LEFT JOIN articles a ON a.id = rr.article_id
+       LEFT JOIN reviewers rv ON rv.id = rr.reviewer_id
        ${whereSql}
        ORDER BY rr.id DESC
        LIMIT ? OFFSET ?`,
       [...args, pageSize, (page - 1) * pageSize]
     );
+    await applyDefaultNameColor(rows);
     // 步骤信息（进度条用）：与其它接口同一套 describeRecord；不改动列白名单与正文截断
     res.json({
       items: rows.map((r) => {

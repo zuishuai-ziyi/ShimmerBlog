@@ -145,6 +145,14 @@ cd ../web && npm run dev
 - **部署要求**：浏览器 WebAuthn 需要 **HTTPS**（`localhost` 例外）。RP 域名默认取 `web_origin` 主机名（生产 `blog.example.com` → RP ID `blog.example.com`），同 RP ID 的服务可共享凭据；后台可显式指定 `passkey_rp_id`（改为裸 `localhost` 会被拒）。注意 **RP ID 变更后已绑定密钥全部失效**，需重新绑定。
 - **数据表**：`user_passkeys`（凭据 id（sha256 索引去重）/ COSE 公钥 / 计数器 / 设备类型与是否云备份 / 名称 / 上次使用时间）；删除用户级联清除。服务端依赖 `@simplewebauthn/server`（MIT）。
 
+## 后台控制台（/admin）
+
+- **七个功能页**：站点 / 邮件 / SSO 登录 / 通行密钥 / **用户 / 文章 / 审核**（后三页已拆成独立组件，切换不丢状态）。
+- **数据互关联**：文章列表点作者 → 用户详情；审核记录点标题 → 文章详情、点作者 → 用户详情；详情抽屉内作者↔文章继续互跳（抽屉叠加，后开在上，Esc 点遮罩即关）。
+- **用户详情**（`GET /api/admin/users/:id`）：资料（头像/昵称/名称色/邮箱验证/状态/权限/简介/注册时间）+ 写作统计（总文章/已发布/草稿/待审/审核总数/通行密钥数）+ 第三方绑定 + 「TA 的文章」列表；可直接编辑资料、管理通行密钥、跳前台空间、删号。
+- **文章详情**（`GET /api/admin/articles/:id`）：完整正文（Markdown 渲染）+ 作者卡 + 审核流水（AI 判定/理由/模型、人工审核员、拒绝理由、时间线）；可置顶/前台打开（已发布）/删除。文章列表支持按标题/摘要/作者昵称搜索、按作者筛选。
+- 操作反馈统一右下角 toast（修复了老版用户/文章/审核页提示无显示点的问题）。
+
 ## API 概览
 
 | 方法 & 路径 | 说明 |
@@ -186,9 +194,9 @@ cd ../web && npm run dev
 
 ```bash
 cd server
-node scripts/smoke-auth.mjs       # 47 项：注册（含邮箱验证码校验）/登录/验证码/OAuth 占位/头像/改名/第三方头像同步（provider 选择/来源回填）/改密与首设/绑定入口与解绑保护
+node scripts/smoke-auth.mjs       # 58 项：注册（含邮箱验证码校验）/登录/验证码/OAuth 绑定（user_oauth_accounts 表）/头像/改名/第三方头像同步（provider 选择/来源回填）/改密与首设/绑定入口与解绑保护
 node scripts/smoke-articles.mjs   # 24 项：草稿可见性/权限/分页/置顶/图片上传/测试用户自清理
-node scripts/smoke-admin.mjs      # 76 项：用户管理/扩展操作/删除用户/站点配置/密钥掩码/第三方登录与出站代理与头像下载限制配置/默认用户名颜色/注册开关/邮件模板元数据
+node scripts/smoke-admin.mjs      # 102 项：用户管理/扩展操作/删除用户/站点配置/密钥掩码/第三方登录与出站代理与头像下载限制配置/默认用户名颜色/注册开关/邮件模板元数据/数据关联与详情（用户详情统计、文章详情全文与审核流水、按作者筛选与搜索）
 node scripts/e2e-mail-tpl.mjs     # 20 项：邮件模板全自定义（元数据/持久化/渲染/置空回退默认+还原原值，测试用户自清理）
 node scripts/smoke-captcha.mjs    # 48 项：行为验证码三引擎（mock 服务：强验证端点拦截/放行、注册与魔法登录信用制免二次验证、错码兑底拦截、资料修改风控窗口、一 key 一用防重放、服务不可用 502 fail-closed；reCAPTCHA 切换/siteverify/重放/502；tianai 切换/check2 二次验证/重放/502；配置还原）
 node scripts/smoke-passkey.mjs     # 41 项：通行密钥登录（虚拟 ES256 认证器）：开关三态/注册/邮箱精确匹配与 usernameless 登录/挑战一次性/计数器回退/userHandle 防挪用/重命名/管理员查看撤销/删除保护/后台设置校验/用户删除级联

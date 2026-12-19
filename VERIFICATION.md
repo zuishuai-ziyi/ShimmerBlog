@@ -694,3 +694,37 @@
   - `server/scripts/smoke-captcha.mjs`：新增 3 条——change-password 发码未登录 401 / 登录态但邮箱不匹配 403 / 登录态 + 邮箱一致 200（行为验证码仍生效）。
   - 一键回归脚本 `tmp/run-pw-smoke.ps1`（+ 辅助 `tmp/pw-smoke-helper.mjs`）：在**独立端口 3013** 起测试实例（不碰用户的 3010 dev server）、备份并临时关闭行为验证码开关后跑 `smoke-auth`（可选 `smoke-captcha`）、结束后**只按端口** `Get-NetTCPConnection -LocalPort <端口> | Stop-Process -Id <owner>` 清理并还原配置。
 - **遗留**：实际跑通结果（smoke-auth / smoke-captcha 用例数与失败数）以本次任务回报为准，本节只记录实现与用例清单。
+
+
+## 66. 管理后台「数据关联 + 详情查看」体系 + AdminView 组件化拆分
+- **需求**：后台各处数据相互关联（文章列表点作者看用户、详情内作者↔文章互跳）；管理员可查看文章/用户详细信息；顺手把 4100+ 行的 AdminView.vue 按功能拆分。
+- **后端**（`server/src/routes/admin.js`，纯新增 + 两列表增强，零破坏）：
+  - 新增 `GET /admin/users/:id`：用户全量资料（ADMIN_SELECT + remote_avatar_url，名称色回填站点默认色）+ 六项统计（articles_total/published/drafts/review_pending/review_total/passkeys）+ `oauth_providers[]` 绑定列表；404/400 齐全。
+  - 新增 `GET /admin/articles/:id`：文章全字段（含 content 正文）+ `author` 资料卡（id/名称色/头像/邮箱/状态/注册时间，可为 null 防御作者被删）+ `review[]` 审核流水（含 reviewer_display_name/reviewer_username/steps/当前阶段标签，按 id 倒序）。
+  - `GET /admin/articles` 增强：`?author=<id>`（用户详情「TA 的文章」复用）；`?q` 扩为标题/摘要/**作者昵称**；SELECT 增补 author_avatar_url/author_remote_avatar_url/author_status/author_email（列表行直接可点）。
+  - `GET /admin/review/records` 增强：author_name_color/author_avatar_url/author_remote_avatar_url + LEFT JOIN reviewers 取 reviewer_display_name/reviewer_username（替代裸 reviewer_id）。
+- **前端拆分**（`web/src/components/admin/` 11 个新文件 + `web/src/styles/admin-shared.css`）：
+  - 基建：`adminCross.ts`（ADMIN_CROSS InjectionKey：openUser/openArticle/flash toast/refreshUsers/refreshArticles/defaultNameColor 跨组件互联）、`types.ts`、`util.ts`、`injectStrict.ts`。
+  - `AdminView.vue` 4181 → 2136 行：用户/文章/审核三 tab 抽成 `UsersPane/ArticlesPane/ReviewPane`（`<KeepAlive>` 缓存实例，切换不丢状态；pane 内 onActivated/onDeactivated 自管轮询启停）；站点/邮件/SSO/通行密钥四 tab 留守；删 6 个已迁弹窗；根级挂两个详情抽屉 + toast；provide adminCross。
+  - `UserDetailDrawer.vue` / `ArticleDetailDrawer.vue`：右滑抽屉，z 序递增（后开在上，作者↔文章互跳不关闭旧抽屉）；用户详情=头像资料卡+kv 资料表+统计格+第三方绑定 chips+「TA 的文章」（点开文章详情）+编辑/通行密钥/空间/删除操作；文章详情=标题/状态/置顶+作者卡（点开用户详情）+摘要+marked 渲染正文（DOMPurify 净化）+审核流水+置顶/前台/删除操作。加载失败态有关闭按钮，404 文案「文章不存在」「用户不存在」。
+  - `ReviewPane.vue`（约 1100 行）：审核流程/AI 配置自管 load+save（直接 PUT /admin/settings，脏检测防轮询覆盖）、审核员 CRUD、审核记录筛选分页；记录行**标题可点开文章详情、作者可点开用户详情**、审核员列显示 display_name。
+  - `AdminUserEditDialog.vue` / `AdminUserPasskeyDialog.vue`：用户编辑/通行密钥弹窗抽成共享组件（UsersPane 行操作与 UserDetailDrawer 两处复用）。
+  - 样式方案：共享样式全部进全局 `admin-shared.css`，选择器统一 `.admin ` 前缀（.admin 只在后台出现，不漏前台）；CSS 变量仍由 AdminView scoped 的 `.admin` 提供；AdminView 删 109 条重复 scoped 规则保留 88 条专有（gate/side/tpl/logo/type-picker 等）。
+  - 顺带修复：原后台 users/articles/review 三 tab 的 flash 提示无显示点（只在 site/mail 等卡片渲染）——现在统一走 cross.flash 全局 toast。
+- **测试**：
+  - `smoke-admin.mjs` +10 → **102/0**：新增「数据关联与详情」段（用户详情结构/stats/404/401、文章详情全文/作者/流水/404、?author= 筛选、?q= 按作者昵称搜、stats 复核、records 增强字段、清理与 review_flow 还原）；另修复第 48 轮 OAuth 迁移后的 8 条陈旧断言（settings 视图已删 github/google client 键→改断言 oauth_providers 表体系）。
+  - `smoke-auth.mjs` 修复 12 条陈旧用例（第 48 轮后从未重跑：users.github_id/google_id 列已被 user_oauth_accounts 表取代）→ **58/0**：新增 bindProvider() helper 直插表造绑定，「Google 无来源」期望改 502、解绑断言改 oauth_accounts 数组、错误文案对齐现行小写 slug 契约。
+  - `smoke-articles.mjs` **24/0**（无改动，回归通过）。
+  - `web` `npm run build`（vue-tsc）0 错误。
+  - 浏览器实测（Chrome DevTools）：登录→7 tab 全渲染；文章 tab 点作者→用户抽屉（kv 8 行/统计/TA 的文章）→点其文章→文章抽屉叠加其上（z 103>102）；审核 tab 点记录标题→文章详情、点作者→用户详情；删除文章的记录详情显示「加载失败：文章不存在」+关闭按钮；编辑用户弹窗→PATCH→toast「✓ 已更新」→行内更新→KeepAlive 切 tab 回来状态保留。
+- **环境坑（记录备查）**：
+  - server 需从 `server/` 目录起（`import 'dotenv/config'` 按 process.cwd() 找 .env）；`server/.env` 已建（PORT=3010/本机 MySQL root/shimmerblog/ADMIN_PASSWORD，密码含 `$` 需引号包裹）。
+  - 本地 DB `settings.admin_password_hash` 已 UPDATE 为 bcrypt('shimmer-admin')（SB_ADMIN_PASSWORD=shimmer-admin）。
+  - WSL 里跑 node.exe 冒烟：WSLENV 不传自定义变量（SB_ADMIN_PASSWORD 落空回退 '123456' 导致「管理密码错误」、DB_PASSWORD 空导致 Access denied）——**冒烟必须从 PowerShell 起**，且 .env 解析要去引号；bash `set -a; . .env` 会展开 `$` 破坏密码（58≠64 字符教训）。
+
+## 67. 后台输入框尺寸异常修复（2026-12-19，样式手术二次返工）
+
+- **症状**：后台所有输入框高达 828px（= 视口高）。Chrome DevTools 实测 computed style 出现畸形规则：\.admin input, .admin select, .gate-col { min-height:100vh }\、\.card h2, .row input[...], .tpl { padding:16px 18px 14px }\——首次样式迁移脚本（tmp/style-fix.py）删除规则体时留下悬空选择器，与相邻规则合并成废规则。
+- **修复**：从 git HEAD 原版 \<style scoped>\ 块用真正的 CSS 解析器（注释/@media 嵌套/规则三分）重新生成 AdminView 保留块：67 条规则（vars/登录门/侧栏/主列/邮件模板/Logo 上传/类型选择/图标选择/type-tag/adv/@media），116 条共享规则全部丢弃（已在 admin-shared.css）。生成时校验括号平衡与规则数；并顺手补齐 \.row input[type=number/url/search/tel]\（原版就漏了 number——此前呈暗色玻璃底+12px 圆角+10px padding）。
+- **验证**：npm run build 0 错误；Chrome 实测站点/用户/文章/审核四个 tab 全部 input/select/textarea 尺寸正常（行输入 37px 高/9px 12px padding、search 34px、checkbox/radio 13px、number 37px 浅底 9px 圆角）；审核记录→文章详情抽屉、文章 tab→详情抽屉、作者卡、Markdown 正文渲染均正常。
+- **教训**：批量改 CSS 别用文本切片脚本——必须解析成完整规则再过滤重组；改完必须开浏览器看 computed style（这类「规则合并」错误 vue-tsc 完全查不出来）。
