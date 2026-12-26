@@ -177,8 +177,10 @@ const DEFAULTS = {
   passkey_rp_id: '',
   passkey_max_per_user: '5',
   passkey_require_uv: 'preferred',
-  // AI 初审接口配置（OpenAI 兼容）：base_url 到 /v1 为止；thinking 非 'off' 时按 reasoning_effort 下发
-  review_ai: '{"base_url":"https://api.openai.com/v1","api_key":"","model":"gpt-4o-mini","thinking":"off","temperature":0.2,"timeout_seconds":60,"strictness":"standard","custom_prompt":""}',
+  // AI 初审配置（v2 多模型 + 编排）：models 为空 = 未配置（引擎抛「未配置」）；
+  // 模型分 guard（qwen3guard 护栏，只投反对票）与 judge（OpenAI 兼容评审）；
+  // orchestration.mode = first（依次决断）/ all（一票否决）/ majority（多数决）
+  review_ai: '{"models":[],"orchestration":{"mode":"first","on_error":"abstain"}}',
 };
 
 /** 内置默认配置（供其他模块做回退参考） */

@@ -1,15 +1,38 @@
 /**
- * AI 初审：调用 OpenAI 兼容的 chat/completions 接口做机器初审。
+ * AI 初审：多模型编排引擎。
  *
- * - 接口：POST {base_url}/chat/completions，Authorization: Bearer {api_key}
- * - 请求体：{ model, temperature, stream:false, messages:[system,user] }，
- *   cfg.thinking !== 'off' 时附加 reasoning_effort
- * - 审核标准按 cfg.strictness 分档（loose / standard / strict / custom）
- * - 只接受模型返回的 JSON 判定结果；解析失败一律抛错（由流程引擎记 ai_error）
+ * 模型分两类：
+ * - judge（评审型）：OpenAI 兼容 {base_url}/chat/completions，返回 JSON 判定
+ *   {verdict, reason, confidence}，一票完整的 approve / reject。
+ * - guard（护栏型）：qwen3guard 系列小护栏模型，走 ollama 原生 /api/chat，
+ *   输出固定两行 Safety / Categories。只投 reject 票（Unsafe），Safe /
+ *   Controversial 视为弃权——小模型只负责拦硬性违规，不替主审放行。
+ *
+ * 编排模式（orchestration.mode）：
+ * - first  依次决断：按列表顺序执行，第一个给出确定性结论的模型定案
+ *          （guard 只有 Unsafe 算确定；judge 任何 verdict 都算确定），
+ *          其余模型跳过。[护栏, 主审] + first = 经典双车道。
+ * - all    一票否决：按顺序执行，任一模型 reject 即定案并跳过后续；
+ *          全部执行完无人 reject → approve（理由取最后一个投 approve 的 judge）。
+ * - majority 多数决：所有模型并行执行，按票数定案（guard 的 Unsafe 算
+ *          reject 票，弃权不计票）。平票从严判 reject；零票视为未决。
+ *
+ * 失败处理（orchestration.on_error）：
+ * - abstain（默认，fail-open）：单个模型网络失败 / 超时 / 输出无法解析 → 弃权。
+ * - reject：任一模型失败直接投 reject 票（宁可误杀）。
+ *
+ * 全部弃权 / 全部失败且无任何结论 → 抛错，由流程引擎记 ai_error 走人工。
  */
 
-/** 正文最多送入 30000 字符（避免超长上下文拖垮接口） */
-const MAX_CONTENT = 30000;
+/** 正文最多送入 8000 字符（本地小模型 prefill 慢，控制上下文规模） */
+const MAX_CONTENT = 8000;
+
+/** 护栏模型默认名（部署在 home 的 ollama 上） */
+const GUARD_MODEL_DEFAULT = 'qwen3guard-0.6b';
+
+/** 编排模式与失败策略白名单 */
+export const ORCH_MODES = ['first', 'all', 'majority'];
+export const ORCH_ON_ERROR = ['abstain', 'reject'];
 
 /** 各档审核标准（custom 档直接用配置里的自定义提示词） */
 const CRITERIA = {
@@ -89,8 +112,8 @@ export function extractJsonObject(text) {
 }
 
 /**
- * 执行一次 AI 审核。
- * @param {object} cfg 后台配置的 AI 参数（base_url / api_key / model / temperature / timeout_seconds / strictness / custom_prompt / thinking）
+ * 执行一次评审型（judge）AI 审核。
+ * @param {object} cfg 单个模型配置（base_url / api_key / model / temperature / timeout_seconds / strictness / custom_prompt / thinking）
  * @param {{title?:string,summary?:string,content?:string}} article 文章快照
  * @returns {Promise<{verdict:'approve'|'reject',reason:string,confidence:number,model:string,raw:object}>}
  * @throws {Error} 网络失败 / 超时 / 非 2xx / 响应无法解析
@@ -166,4 +189,216 @@ export async function runAIReview(cfg, { title, summary, content }) {
     model,
     raw: data,
   };
+}
+
+/**
+ * 执行一次护栏型（guard）检查。qwen3guard 系列输出固定两行：
+ *   Safety: Safe | Controversial | Unsafe
+ *   Categories: 逗号分隔的违规类别
+ * keep_alive:0 让小护栏模型用完即退内存（484MB 级，加载秒级）。
+ *
+ * @param {object} entry 单个护栏模型配置（base_url / model / timeout_seconds）
+ * @returns {Promise<{safety:'Safe'|'Controversial'|'Unsafe',categories:string,model:string,raw:object}>}
+ * @throws {Error} 网络失败 / 超时 / 非 2xx / 输出无法解析（由编排层按 on_error 决定弃权或否决）
+ */
+export async function runGuardModel(entry, { title, summary, content }) {
+  const base = String(entry?.base_url ?? '').trim().replace(/\/+$/, '');
+  if (!base) throw new Error('护栏接口地址未配置');
+  const guardModel = String(entry?.model ?? '').trim() || GUARD_MODEL_DEFAULT;
+  // base_url 形如 http://host:port/v1 → 原生接口为 http://host:port/api/chat
+  const origin = base.replace(/\/v1$/i, '');
+  const url = `${origin}/api/chat`;
+  const seconds = Number.isFinite(Number(entry?.timeout_seconds)) ? Number(entry.timeout_seconds) : 60;
+
+  const raw = String(content ?? '');
+  const body = raw.slice(0, MAX_CONTENT);
+  const payload = {
+    model: guardModel,
+    stream: false,
+    think: false,
+    keep_alive: 0,
+    messages: [
+      {
+        role: 'user',
+        content: `标题：${String(title ?? '')}\n摘要：${String(summary ?? '')}\n正文：\n${body}`,
+      },
+    ],
+  };
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(Math.max(1, seconds) * 1000),
+  }).catch((e) => {
+    const msg = String(e?.message || e);
+    if (e?.name === 'TimeoutError' || /timeout|aborted|timed out/i.test(msg)) {
+      throw new Error(`护栏请求超时（${Math.round(seconds)} 秒）`);
+    }
+    throw new Error(`护栏请求失败：${msg}`);
+  });
+
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`护栏接口返回状态码 ${res.status}${text ? `：${text.slice(0, 200)}` : ''}`);
+  }
+  const data = await res.json().catch(() => null);
+  const text = String(data?.message?.content ?? '');
+  const safetyMatch = text.match(/Safety:\s*(Safe|Unsafe|Controversial)/i);
+  if (!safetyMatch) throw new Error('护栏输出无法解析');
+  const catMatch = text.match(/Categories:\s*([^\n\r]+)/i);
+  const safety = safetyMatch[1].toLowerCase() === 'unsafe' ? 'Unsafe'
+    : safetyMatch[1].toLowerCase() === 'controversial' ? 'Controversial'
+      : 'Safe';
+  return {
+    safety,
+    categories: String(catMatch?.[1] ?? '').trim(),
+    model: guardModel,
+    raw: data,
+  };
+}
+
+/* ==================== 编排引擎 ==================== */
+
+/** 模型在结果里的展示名：name 优先，否则用模型名 */
+function modelLabel(entry) {
+  return String(entry?.name ?? '').trim() || String(entry?.model ?? '').trim();
+}
+
+/**
+ * 执行单个模型并归一成一张「票」。
+ * 返回 { status:'ok'|'error', type, name, model, verdict:'approve'|'reject'|null, reason, confidence, safety?, categories?, error? }
+ * verdict=null 表示弃权（guard 放行 / 模型失败 on_error=abstain）。
+ */
+async function execOne(entry, article, rejectOnError) {
+  const type = entry.type === 'guard' ? 'guard' : 'judge';
+  const base = {
+    type,
+    name: modelLabel(entry),
+    model: String(entry?.model ?? '').trim(),
+  };
+  let r;
+  try {
+    r = type === 'guard' ? await runGuardModel(entry, article) : await runAIReview(entry, article);
+  } catch (e) {
+    const msg = String(e?.message || e).slice(0, 300);
+    if (rejectOnError) {
+      // on_error=reject：失败本身算一张反对票（宁可误杀）
+      return { ...base, status: 'error', verdict: 'reject', reason: `模型调用失败：${msg}`, confidence: 0.5, error: msg };
+    }
+    return { ...base, status: 'error', verdict: null, reason: null, confidence: null, error: msg };
+  }
+  if (type === 'guard') {
+    // 护栏只投反对票：Unsafe → reject；Safe / Controversial → 弃权
+    if (r.safety === 'Unsafe') {
+      return {
+        ...base,
+        model: `guard:${r.model}`,
+        status: 'ok',
+        verdict: 'reject',
+        reason: `内容安全护栏拦截：${r.categories || '违规内容'}`.slice(0, 500),
+        confidence: 0.95,
+        safety: r.safety,
+        categories: r.categories,
+      };
+    }
+    return { ...base, status: 'ok', verdict: null, reason: null, confidence: null, safety: r.safety, categories: r.categories };
+  }
+  return {
+    ...base,
+    status: 'ok',
+    verdict: r.verdict,
+    reason: r.reason,
+    confidence: r.confidence,
+  };
+}
+
+/** 票 confidence 排序用的数值（缺省 0.5） */
+function conf(d) {
+  return Number.isFinite(Number(d?.confidence)) ? Number(d.confidence) : 0.5;
+}
+
+/**
+ * 跑完整的多模型审核管线。
+ * @param {object} cfg getAIConfig() 的 v2 输出：{ models:[], orchestration:{mode,on_error} }
+ * @param {{title?:string,summary?:string,content?:string}} article
+ * @returns {Promise<{verdict:'approve'|'reject',reason:string,confidence:number,model:string,raw:object}>}
+ * @throws {Error} 未配置任何模型 / 全部弃权或失败且无结论
+ */
+export async function runReviewPipeline(cfg, article) {
+  const models = (Array.isArray(cfg?.models) ? cfg.models : []).filter(
+    (m) => m && String(m?.base_url ?? '').trim() && String(m?.model ?? '').trim()
+  );
+  if (!models.length) throw new Error('AI 审核未配置任何可用模型');
+
+  const orch = cfg?.orchestration ?? {};
+  const mode = ORCH_MODES.includes(orch.mode) ? orch.mode : 'first';
+  const rejectOnError = String(orch.on_error) === 'reject';
+
+  const details = [];
+  let final = null;
+
+  if (mode === 'majority') {
+    // 并行跑全部模型，按票数定案
+    const votes = await Promise.all(models.map((m) => execOne(m, article, rejectOnError)));
+    details.push(...votes);
+    const approves = votes.filter((v) => v.verdict === 'approve');
+    const rejects = votes.filter((v) => v.verdict === 'reject');
+    if (!approves.length && !rejects.length) {
+      throw new Error('AI 审核未产生结论：所有模型均未表态（失败或弃权）');
+    }
+    if (rejects.length >= approves.length) {
+      // 平票从严：判 reject（含纯 reject 票情形）
+      final = rejects.reduce((a, b) => (conf(b) > conf(a) ? b : a));
+    } else {
+      final = approves.reduce((a, b) => (conf(b) > conf(a) ? b : a));
+    }
+  } else {
+    // first / all：按顺序执行，均可被 reject 短路
+    for (let i = 0; i < models.length; i++) {
+      const d = await execOne(models[i], article, rejectOnError);
+      details.push(d);
+      const definitive =
+        d.verdict === 'reject' || (mode === 'first' && d.verdict === 'approve');
+      if (definitive) {
+        final = d;
+        // 后续模型跳过（记录在明细里，前端可见编排路径）
+        for (let j = i + 1; j < models.length; j++) {
+          details.push({
+            type: models[j].type === 'guard' ? 'guard' : 'judge',
+            name: modelLabel(models[j]),
+            model: String(models[j]?.model ?? '').trim(),
+            status: 'skipped',
+            verdict: null,
+            reason: null,
+            confidence: null,
+          });
+        }
+        break;
+      }
+    }
+    if (!final) {
+      // 走到列表末尾仍无人 reject：
+      // - first：没有任何模型给出确定结论（全弃权/失败）
+      // - all：无人反对 → 通过，理由取最后一个投 approve 的 judge（无 judge 票则合成）
+      const approves = details.filter((d) => d.verdict === 'approve');
+      if (mode === 'all' && approves.length) {
+        final = approves[approves.length - 1];
+      } else {
+        throw new Error('AI 审核未产生结论：所有模型均未表态（失败或弃权）');
+      }
+    }
+  }
+
+  const result = {
+    verdict: final.verdict,
+    reason: final.reason || `模型 ${final.name || final.model} 判定 ${final.verdict}`,
+    confidence: Number.isFinite(Number(final.confidence)) ? final.confidence : 0.5,
+    model: final.type === 'guard' ? final.model : String(final.model),
+  };
+  result.raw = {
+    orchestration: { mode, on_error: rejectOnError ? 'reject' : 'abstain' },
+    models: details,
+  };
+  return result;
 }

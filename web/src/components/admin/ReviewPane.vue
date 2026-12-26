@@ -61,45 +61,80 @@
       </div>
     </div>
 
-    <!-- AI 审核配置 -->
+    <!-- AI 审核配置（多模型 + 编排） -->
     <div class="card">
-      <h2>AI 审核配置</h2>
-      <p class="hint">AI 审核使用兼容 OpenAI 协议的接口；API Key 留空表示保持原值不变，勾选「清除」则保存后清空已配置的 Key。</p>
-      <div class="grid">
-        <label class="row"><span>接口地址</span><input v-model.trim="reviewAiCfg.base_url" placeholder="https://api.openai.com/v1" autocomplete="off" /></label>
-        <label class="row"><span>API Key</span><input v-model="reviewAiCfg.api_key" type="password" :placeholder="aiKeySet ? '已配置，留空保持不变' : '未配置'" autocomplete="new-password" /></label>
-        <label class="row"><span>模型</span><input v-model.trim="reviewAiCfg.model" placeholder="gpt-4o-mini" autocomplete="off" /></label>
-        <label class="row"><span>思考强度</span>
-          <select :value="reviewAiCfg.thinking" @change="setAiThinking">
-            <option value="off">不使用</option>
-            <option value="low">低</option>
-            <option value="medium">中</option>
-            <option value="high">高</option>
+      <h2>AI 审核配置 <small>{{ aiModels.length }} 个模型</small></h2>
+      <p class="hint">可配置多个模型协同审核：护栏型（qwen3guard 等小模型，只拦硬性违规）与评审型（OpenAI 兼容接口，给出完整判定）。评审型 API Key 留空表示保持原值。</p>
+
+      <div class="grid rv-orch">
+        <label class="row"><span>编排方式</span>
+          <select :value="aiOrchMode" @change="setOrchMode">
+            <option value="first">依次决断（前一个定案则后续跳过）</option>
+            <option value="all">一票否决（任一模型拒绝即拒绝）</option>
+            <option value="majority">多数决（并行投票，平票从严）</option>
           </select>
         </label>
-        <label class="row"><span>温度</span>
-          <input :value="aiTemperature" type="number" min="0" max="2" step="0.1" @input="onAiTempInput($event)" />
-        </label>
-        <label class="row"><span>超时（秒）</span>
-          <input :value="aiTimeout" type="number" min="5" max="300" step="1" @input="onAiTimeoutInput($event)" />
+        <label class="row"><span>模型失败时</span>
+          <select :value="aiOnError" @change="setOrchOnError">
+            <option value="abstain">弃权（fail-open，不影响其他模型）</option>
+            <option value="reject">拒绝（宁可误杀）</option>
+          </select>
         </label>
       </div>
-      <label class="row check"><input type="checkbox" v-model="aiClearKey" /><span>清除已配置的 API Key（保存后生效）</span></label>
 
-      <div class="rv-strict">
-        <span class="dim">审核严格度</span>
-        <label class="rv-opt"><input type="radio" name="rv-strict" :checked="reviewAiCfg.strictness === 'loose'" @change="setStrictness('loose')" />宽松</label>
-        <label class="rv-opt"><input type="radio" name="rv-strict" :checked="reviewAiCfg.strictness === 'standard'" @change="setStrictness('standard')" />标准</label>
-        <label class="rv-opt"><input type="radio" name="rv-strict" :checked="reviewAiCfg.strictness === 'strict'" @change="setStrictness('strict')" />严格</label>
-        <label class="rv-opt"><input type="radio" name="rv-strict" :checked="reviewAiCfg.strictness === 'custom'" @change="setStrictness('custom')" />自定义</label>
+      <div v-for="(m, i) in aiModels" :key="m.id" class="rv-model" :class="m.type">
+        <div class="rv-model-head">
+          <span class="pill" :class="m.type === 'guard' ? 'draft' : 'active'">{{ m.type === 'guard' ? '护栏' : '评审' }}</span>
+          <span class="dim">#{{ i + 1 }}</span>
+          <label class="rv-inline"><span>名称</span><input v-model.trim="m.name" :placeholder="m.type === 'guard' ? '内容安全护栏' : m.model || '主审模型'" maxlength="50" /></label>
+          <span class="rv-move">
+            <button class="ghost sm" :disabled="i === 0" @click="moveModel(i, -1)" title="上移">↑</button>
+            <button class="ghost sm" :disabled="i === aiModels.length - 1" @click="moveModel(i, 1)" title="下移">↓</button>
+            <button class="ghost sm" @click="removeModel(i)" title="删除">✕</button>
+          </span>
+        </div>
+        <div class="grid">
+          <label class="row"><span>接口地址</span><input v-model.trim="m.base_url" placeholder="http://127.0.0.1:11434/v1" autocomplete="off" /></label>
+          <label class="row"><span>模型</span><input v-model.trim="m.model" :placeholder="m.type === 'guard' ? 'qwen3guard-0.6b' : 'qwen3.5:4b'" autocomplete="off" /></label>
+          <label class="row"><span>超时（秒）</span><input :value="m.timeout_seconds" type="number" min="5" max="300" step="1" @input="onModelTimeout(i, $event)" /></label>
+          <template v-if="m.type === 'judge'">
+            <label class="row"><span>API Key</span><input v-model="m.api_key" type="password" :placeholder="aiKeySetMap[m.id] ? '已配置，留空保持不变' : '未配置（本地 ollama 可留空）'" autocomplete="new-password" /></label>
+            <label class="row"><span>思考强度</span>
+              <select :value="m.thinking" @change="onModelThinking(i, $event)">
+                <option value="off">不使用</option>
+                <option value="none">关闭（本地模型推荐）</option>
+                <option value="low">低</option>
+                <option value="medium">中</option>
+                <option value="high">高</option>
+              </select>
+            </label>
+            <label class="row"><span>温度</span><input :value="m.temperature" type="number" min="0" max="2" step="0.1" @input="onModelTemperature(i, $event)" /></label>
+          </template>
+        </div>
+        <template v-if="m.type === 'judge'">
+          <div class="rv-strict">
+            <span class="dim">审核严格度</span>
+            <label class="rv-opt"><input type="radio" :name="`rv-strict-${m.id}`" :checked="m.strictness === 'loose'" @change="setModelStrictness(i, 'loose')" />宽松</label>
+            <label class="rv-opt"><input type="radio" :name="`rv-strict-${m.id}`" :checked="m.strictness === 'standard'" @change="setModelStrictness(i, 'standard')" />标准</label>
+            <label class="rv-opt"><input type="radio" :name="`rv-strict-${m.id}`" :checked="m.strictness === 'strict'" @change="setModelStrictness(i, 'strict')" />严格</label>
+            <label class="rv-opt"><input type="radio" :name="`rv-strict-${m.id}`" :checked="m.strictness === 'custom'" @change="setModelStrictness(i, 'custom')" />自定义</label>
+          </div>
+          <div v-if="m.strictness === 'custom'" class="rv-custom">
+            <p class="hint">自定义审核标准：以下内容将作为审核标准的全文发送给该模型。</p>
+            <textarea v-model="m.custom_prompt" class="ta mono" rows="4" spellcheck="false" placeholder="例如：拒绝人身攻击、泄露他人隐私、虚假广告等内容……" />
+          </div>
+          <label v-if="aiKeySetMap[m.id]" class="row check"><input type="checkbox" v-model="aiClearKeyMap[m.id]" /><span>清除该模型已配置的 API Key（保存后生效）</span></label>
+        </template>
+        <p v-else class="hint">护栏模型走 ollama 原生接口（/api/chat），只投反对票：Unsafe 拒绝，Safe/Controversial 弃权，不替评审模型放行。</p>
       </div>
-      <div v-if="reviewAiCfg.strictness === 'custom'" class="rv-custom">
-        <p class="hint">自定义审核标准：以下内容将作为审核标准的全文发送给 AI。</p>
-        <textarea v-model="reviewAiCfg.custom_prompt" class="ta mono" rows="6" spellcheck="false" placeholder="例如：拒绝人身攻击、泄露他人隐私、虚假广告等内容……" />
+
+      <div class="rv-add">
+        <button class="ghost" @click="addModel('judge')">+ 添加评审模型</button>
+        <button class="ghost" @click="addModel('guard')">+ 添加护栏模型</button>
       </div>
 
       <div class="ops inline">
-        <button class="primary" :disabled="saving" @click="saveReviewAi">{{ saving ? '保存中…' : '保存 AI 配置' }}</button>
+        <button class="primary" :disabled="saving || !aiModels.length" @click="saveReviewAi">{{ saving ? '保存中…' : '保存 AI 配置' }}</button>
         <button class="ghost" :disabled="aiTestBusy" @click="openAiTest">{{ aiTestBusy ? '测试中…' : '测试 AI 审核' }}</button>
         <span v-if="flash && flashScope === 'ai'" class="flash">{{ flash }}</span>
       </div>
@@ -250,6 +285,20 @@
           <button class="primary" :disabled="aiTestBusy" @click="runAiTest">{{ aiTestBusy ? '测试中…' : '开始测试' }}</button>
         </div>
         <p v-if="aiTestResult" class="hint rv-pre" :class="{ ok: aiTestOk }">{{ aiTestResult }}</p>
+        <div v-if="aiTestModels.length" class="rv-test-detail">
+          <div v-for="(d, idx) in aiTestModels" :key="idx" class="rv-test-row" :class="d.status">
+            <span class="pill" :class="d.type === 'guard' ? 'draft' : 'active'">{{ d.type === 'guard' ? '护栏' : d.type === 'judge' ? '评审' : '—' }}</span>
+            <strong>{{ d.name || d.model || `模型${idx + 1}` }}</strong>
+            <span class="dim">{{ d.model }}</span>
+            <span v-if="d.status === 'skipped'" class="dim">跳过（前置模型已定案）</span>
+            <span v-else-if="d.status === 'error'" class="err">失败：{{ d.error }}</span>
+            <template v-else>
+              <span v-if="d.type === 'guard'" class="dim">{{ d.safety }}{{ d.categories ? `（${d.categories}）` : '' }} → {{ d.verdict === 'reject' ? '拒绝' : '弃权' }}</span>
+              <span v-else :class="d.verdict === 'approve' ? 'ok-text' : 'err'">{{ d.verdict === 'approve' ? '通过' : '拒绝' }}</span>
+              <span v-if="d.reason" class="dim">{{ d.reason }}</span>
+            </template>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -305,7 +354,7 @@ import { useSilentPolling } from '../../stores/polling';
 import { injectStrict } from './injectStrict';
 import { ADMIN_CROSS } from './adminCross';
 import { selValue, toNum, clampNum, boolOf, parseJsonObj, revErr, fmtDate, fmtDateTime, stageText, recordStatusText } from './util';
-import type { AdminReviewRecord, ReviewApproveAction, ReviewRejectAction, Reviewer, ReviewFlowCfg, ReviewAiCfg, RecordStatusFilter, StageFilter, ReviewStage } from './types';
+import type { AdminReviewRecord, ReviewApproveAction, ReviewRejectAction, Reviewer, ReviewFlowCfg, ReviewAiCfg, ReviewAiModel, ReviewOrchMode, ReviewOrchOnError, AiTestModelDetail, AiTestResult, RecordStatusFilter, StageFilter, ReviewStage } from './types';
 import bundledAvatar from '../../assets/default-avatar.svg';
 
 const cross = injectStrict(ADMIN_CROSS, 'ReviewPane');
@@ -441,52 +490,107 @@ async function saveReviewFlow() {
   showFlash('✓ 审核流程已保存', 'flow');
 }
 
-/* ==================== AI 审核配置 ==================== */
-const reviewAiCfg = reactive<ReviewAiCfg>({
-  base_url: '',
-  api_key: '',
-  model: '',
-  thinking: 'off',
-  temperature: 0.7,
-  timeout_seconds: 60,
-  strictness: 'standard',
-  custom_prompt: '',
-});
-const aiKeySet = ref(false);
-const aiClearKey = ref(false);
-const aiTemperature = ref('0.7');
-const aiTimeout = ref('60');
+/* ==================== AI 审核配置（多模型 + 编排） ==================== */
+const aiModels = ref<ReviewAiModel[]>([]);
+const aiOrchMode = ref<ReviewOrchMode>('first');
+const aiOnError = ref<ReviewOrchOnError>('abstain');
+/** 每个模型是否有已保存的 API Key（GET 回传 '__KEEP__' 时为 true） */
+const aiKeySetMap = reactive<Record<string, boolean>>({});
+/** 每个模型勾选「清除已配置 Key」 */
+const aiClearKeyMap = reactive<Record<string, boolean>>({});
+let aiIdSeq = 0;
 
-function setAiThinking(ev: Event) {
+function newModelId(): string {
+  aiIdSeq += 1;
+  return `m${Date.now().toString(36)}${aiIdSeq}`;
+}
+
+function addModel(type: 'guard' | 'judge') {
+  aiModels.value.push({
+    id: newModelId(),
+    name: '',
+    type,
+    base_url: '',
+    api_key: '',
+    model: type === 'guard' ? 'qwen3guard-0.6b' : '',
+    thinking: 'none',
+    temperature: 0.2,
+    timeout_seconds: type === 'guard' ? 60 : 300,
+    strictness: 'standard',
+    custom_prompt: '',
+  });
+  aiClearKeyMap[aiModels.value[aiModels.value.length - 1].id] = false;
+}
+
+function removeModel(i: number) {
+  const [m] = aiModels.value.splice(i, 1);
+  if (m) {
+    delete aiKeySetMap[m.id];
+    delete aiClearKeyMap[m.id];
+  }
+}
+
+function moveModel(i: number, dir: -1 | 1) {
+  const j = i + dir;
+  if (j < 0 || j >= aiModels.value.length) return;
+  const arr = aiModels.value;
+  [arr[i], arr[j]] = [arr[j], arr[i]];
+}
+
+function setOrchMode(ev: Event) {
   const v = selValue(ev);
-  reviewAiCfg.thinking = v === 'low' || v === 'medium' || v === 'high' ? v : 'off';
+  aiOrchMode.value = v === 'all' || v === 'majority' ? v : 'first';
 }
-function setStrictness(v: string) {
-  reviewAiCfg.strictness = v === 'loose' || v === 'strict' || v === 'custom' ? v : 'standard';
+function setOrchOnError(ev: Event) {
+  const v = selValue(ev);
+  aiOnError.value = v === 'reject' ? 'reject' : 'abstain';
 }
-function onAiTempInput(ev: Event) {
-  aiTemperature.value = (ev.target as HTMLInputElement).value;
+function onModelTimeout(i: number, ev: Event) {
+  const m = aiModels.value[i];
+  if (m) m.timeout_seconds = Math.round(clampNum(toNum((ev.target as HTMLInputElement).value, m.timeout_seconds), 5, 300, m.timeout_seconds));
 }
-function onAiTimeoutInput(ev: Event) {
-  aiTimeout.value = (ev.target as HTMLInputElement).value;
+function onModelThinking(i: number, ev: Event) {
+  const v = selValue(ev);
+  const m = aiModels.value[i];
+  if (m) m.thinking = v === 'none' || v === 'low' || v === 'medium' || v === 'high' ? v : 'off';
+}
+function onModelTemperature(i: number, ev: Event) {
+  const m = aiModels.value[i];
+  if (m) m.temperature = clampNum(toNum((ev.target as HTMLInputElement).value, m.temperature ?? 0.2), 0, 2, m.temperature ?? 0.2);
+}
+function setModelStrictness(i: number, v: string) {
+  const m = aiModels.value[i];
+  if (m) m.strictness = v === 'loose' || v === 'strict' || v === 'custom' ? v : 'standard';
 }
 
 function buildReviewAi(): ReviewAiCfg {
-  const typed = reviewAiCfg.api_key.trim();
   return {
-    base_url: reviewAiCfg.base_url.trim(),
-    // '' = 保持原值；__CLEAR__ = 清空；其他 = 新值
-    api_key: aiClearKey.value ? '__CLEAR__' : typed,
-    model: reviewAiCfg.model.trim(),
-    thinking: reviewAiCfg.thinking,
-    temperature: clampNum(toNum(aiTemperature.value, 0.7), 0, 2, 0.7),
-    timeout_seconds: Math.round(clampNum(toNum(aiTimeout.value, 60), 5, 300, 60)),
-    strictness: reviewAiCfg.strictness,
-    custom_prompt: reviewAiCfg.custom_prompt,
+    models: aiModels.value.map((m) => {
+      const typed = (m.api_key ?? '').trim();
+      return {
+        id: m.id,
+        name: m.name,
+        type: m.type,
+        base_url: m.base_url.trim(),
+        // '' = 保持原值；__CLEAR__ = 清空；其他 = 新值
+        api_key: aiClearKeyMap[m.id] ? '__CLEAR__' : typed,
+        model: m.model.trim(),
+        thinking: m.type === 'judge' ? m.thinking : undefined,
+        temperature: m.type === 'judge' ? m.temperature : undefined,
+        timeout_seconds: Math.round(clampNum(toNum(m.timeout_seconds, 60), 5, 300, 60)),
+        strictness: m.type === 'judge' ? m.strictness : undefined,
+        custom_prompt: m.type === 'judge' ? m.custom_prompt : undefined,
+      } as ReviewAiModel;
+    }),
+    orchestration: { mode: aiOrchMode.value, on_error: aiOnError.value },
   };
 }
 
 async function saveReviewAi() {
+  if (!aiModels.value.some((m) => m.type === 'judge')) {
+    showFlash('至少需要一个评审模型（护栏模型无法放行文章）', 'ai');
+    return;
+  }
   const ok = await saveReviewSetting('review_ai', JSON.stringify(buildReviewAi()));
   if (!ok) return;
   await loadReviewSettings();
@@ -500,14 +604,22 @@ const aiTestContent = ref('');
 const aiTestBusy = ref(false);
 const aiTestResult = ref('');
 const aiTestOk = ref(false);
+const aiTestModels = ref<AiTestModelDetail[]>([]);
 
 function openAiTest() {
   aiTestTitle.value = '';
   aiTestContent.value = '';
   aiTestResult.value = '';
+  aiTestModels.value = [];
   aiTestOk.value = false;
   aiTestOpen.value = true;
 }
+
+const ORCH_MODE_LABEL: Record<string, string> = {
+  first: '依次决断',
+  all: '一票否决',
+  majority: '多数决',
+};
 
 async function runAiTest() {
   if (!aiTestContent.value.trim()) {
@@ -517,18 +629,25 @@ async function runAiTest() {
   }
   aiTestBusy.value = true;
   aiTestResult.value = '';
+  aiTestModels.value = [];
   try {
-    const { data } = await adminHttp.post('/admin/review/ai-test', {
+    // 本地模型冷启动可能 30s+，超时取全部模型的最大 timeout + 10s 余量
+    const maxTimeout = aiModels.value.reduce((t, m) => Math.max(t, toNum(m.timeout_seconds, 60)), 20);
+    const { data } = await adminHttp.post<AiTestResult>('/admin/review/ai-test', {
       title: aiTestTitle.value || undefined,
       content: aiTestContent.value,
+    }, {
+      timeout: Math.max(20000, maxTimeout * 1000 + 10000),
     });
-    aiTestOk.value = true;
+    aiTestOk.value = data.verdict === 'approve';
     aiTestResult.value = [
-      `结论：${data.verdict ?? '—'}`,
+      `结论：${data.verdict === 'approve' ? '通过' : '拒绝'}`,
       `理由：${data.reason ?? '—'}`,
       `置信度：${data.confidence ?? '—'}`,
-      `模型：${data.model ?? '—'}`,
-    ].join('\n');
+      `定案模型：${data.model ?? '—'}`,
+      data.mode ? `编排：${ORCH_MODE_LABEL[data.mode] ?? data.mode}` : null,
+    ].filter(Boolean).join('\n');
+    aiTestModels.value = Array.isArray(data.models) ? data.models : [];
   } catch (e) {
     aiTestOk.value = false;
     aiTestResult.value = '测试失败：' + revErr(e);
@@ -814,22 +933,79 @@ function applyReviewFlow(raw: Record<string, unknown>) {
 }
 
 function applyReviewAi(raw: Record<string, unknown>) {
-  reviewAiCfg.base_url = typeof raw.base_url === 'string' ? raw.base_url : '';
-  const key = typeof raw.api_key === 'string' ? raw.api_key : '';
-  aiKeySet.value = key === '__KEEP__';
-  reviewAiCfg.api_key = '';
-  reviewAiCfg.model = typeof raw.model === 'string' ? raw.model : '';
-  const thinking = raw.thinking;
-  reviewAiCfg.thinking = thinking === 'low' || thinking === 'medium' || thinking === 'high' ? thinking : 'off';
-  reviewAiCfg.temperature = clampNum(toNum(raw.temperature, 0.7), 0, 2, 0.7);
-  reviewAiCfg.timeout_seconds = Math.round(clampNum(toNum(raw.timeout_seconds, 60), 5, 300, 60));
-  const strictness = raw.strictness;
-  reviewAiCfg.strictness =
-    strictness === 'loose' || strictness === 'strict' || strictness === 'custom' ? strictness : 'standard';
-  reviewAiCfg.custom_prompt = typeof raw.custom_prompt === 'string' ? raw.custom_prompt : '';
-  aiTemperature.value = String(reviewAiCfg.temperature);
-  aiTimeout.value = String(reviewAiCfg.timeout_seconds);
-  aiClearKey.value = false;
+  // 与服务端 getAIConfig 的 v1→v2 迁移规则保持一致：首次保存前 GET 到的还是 v1 形状
+  const models: ReviewAiModel[] = [];
+  const guardType = (t: unknown) => (t === 'guard' ? 'guard' : 'judge');
+  const normJudge = (entry: ReviewAiModel, src: Record<string, unknown>): ReviewAiModel => {
+    const thinking = src.thinking;
+    const strictness = src.strictness;
+    return {
+      ...entry,
+      thinking: thinking === 'none' || thinking === 'low' || thinking === 'medium' || thinking === 'high' ? thinking : 'off',
+      temperature: clampNum(toNum(src.temperature, 0.2), 0, 2, 0.2),
+      timeout_seconds: Math.round(clampNum(toNum(src.timeout_seconds, 300), 5, 300, 300)),
+      strictness: strictness === 'loose' || strictness === 'strict' || strictness === 'custom' ? strictness : 'standard',
+      custom_prompt: typeof src.custom_prompt === 'string' ? src.custom_prompt : '',
+    };
+  };
+  if (Array.isArray(raw.models)) {
+    // v2：逐项回填（api_key 已被后端脱敏为 '__KEEP__' = 已配置）
+    raw.models.forEach((item, i) => {
+      if (!item || typeof item !== 'object') return;
+      const src = item as Record<string, unknown>;
+      const type = guardType(src.type);
+      const id = typeof src.id === 'string' && src.id ? src.id : newModelId();
+      const maskedKey = typeof src.api_key === 'string' ? src.api_key : '';
+      if (maskedKey === '__KEEP__') aiKeySetMap[id] = true;
+      const entry: ReviewAiModel = {
+        id,
+        name: typeof src.name === 'string' ? src.name : '',
+        type,
+        base_url: typeof src.base_url === 'string' ? src.base_url : '',
+        api_key: '',
+        model: typeof src.model === 'string' ? src.model : '',
+        timeout_seconds: type === 'guard'
+          ? Math.round(clampNum(toNum(src.timeout_seconds, 60), 5, 300, 60))
+          : Math.round(clampNum(toNum(src.timeout_seconds, 300), 5, 300, 300)),
+      };
+      models.push(type === 'guard' ? entry : normJudge(entry, src));
+    });
+    const orch = (raw.orchestration && typeof raw.orchestration === 'object' ? raw.orchestration : {}) as Record<string, unknown>;
+    aiOrchMode.value = orch.mode === 'all' || orch.mode === 'majority' ? orch.mode : 'first';
+    aiOnError.value = orch.on_error === 'reject' ? 'reject' : 'abstain';
+  } else {
+    // v1：guard_enabled/guard_model + 主模型字段 → 与服务端迁移同构
+    const baseUrl = typeof raw.base_url === 'string' ? raw.base_url : '';
+    if (raw.guard_enabled) {
+      models.push({
+        id: 'guard',
+        name: '内容安全护栏',
+        type: 'guard',
+        base_url: baseUrl,
+        api_key: '',
+        model: typeof raw.guard_model === 'string' && raw.guard_model ? raw.guard_model : 'qwen3guard-0.6b',
+        timeout_seconds: 60,
+      });
+    }
+    const main = typeof raw.model === 'string' ? raw.model.trim() : '';
+    if (main) {
+      const maskedKey = typeof raw.api_key === 'string' ? raw.api_key : '';
+      if (maskedKey === '__KEEP__') aiKeySetMap.main = true;
+      models.push(normJudge({
+        id: 'main',
+        name: '',
+        type: 'judge',
+        base_url: baseUrl,
+        api_key: '',
+        model: main,
+        timeout_seconds: 300,
+      }, raw));
+    }
+    aiOrchMode.value = 'first';
+    aiOnError.value = 'abstain';
+  }
+  aiModels.value = models;
+  for (const m of models) aiClearKeyMap[m.id] = false;
 }
 
 /** 审核设置表单的「已保存基线」：轮询回填后记录快照，表单改脏后跳过回填避免覆盖未保存内容 */
@@ -848,17 +1024,8 @@ function reviewSignature(): string {
       humanOnApprove: humanOnApprove.value,
       humanOnReject: humanOnReject.value,
     },
-    ai: {
-      base_url: reviewAiCfg.base_url,
-      api_key: reviewAiCfg.api_key,
-      clear_key: aiClearKey.value,
-      model: reviewAiCfg.model,
-      thinking: reviewAiCfg.thinking,
-      temperature: aiTemperature.value,
-      timeout: aiTimeout.value,
-      strictness: reviewAiCfg.strictness,
-      custom_prompt: reviewAiCfg.custom_prompt,
-    },
+    // ai 段直接取保存载荷：签名基线 = 服务端已保存状态，任何表单改动都会偏离
+    ai: buildReviewAi(),
   });
 }
 

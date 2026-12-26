@@ -760,6 +760,115 @@
   color: var(--green);
 }
 
+/* ---------- AI 多模型编排 ---------- */
+.admin .rv-orch {
+  margin-bottom: 14px;
+}
+
+.admin .rv-model {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px 14px;
+  margin-bottom: 12px;
+  background: var(--bg);
+}
+
+.admin .rv-model.guard {
+  border-left: 3px solid #d97706;
+}
+
+.admin .rv-model.judge {
+  border-left: 3px solid var(--blue);
+}
+
+.admin .rv-model-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.admin .rv-model-head .dim {
+  font-size: 12px;
+}
+
+.admin .rv-inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.admin .rv-inline span {
+  font-size: 12.5px;
+  color: var(--text-2);
+  flex: none;
+}
+
+.admin .rv-inline input {
+  flex: 1;
+  min-width: 0;
+}
+
+.admin .rv-move {
+  display: flex;
+  gap: 6px;
+  flex: none;
+}
+
+.admin .rv-move .ghost.sm {
+  padding: 2px 9px;
+}
+
+.admin .rv-add {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.admin .rv-test-detail {
+  margin-top: 14px;
+  border-top: 1px dashed var(--border);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.admin .rv-test-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.admin .rv-test-row .pill {
+  flex: none;
+}
+
+.admin .rv-test-row .dim {
+  color: var(--text-3);
+}
+
+.admin .rv-test-row .err {
+  color: var(--red);
+}
+
+.admin .rv-test-row .ok-text {
+  color: var(--green);
+}
+
+.admin .rv-test-row.skipped {
+  opacity: 0.55;
+}
+
+.admin .rv-test-row.error strong {
+  color: var(--red);
+}
+
 /* ---------- 详情抽屉（用户 / 文章详情，右侧滑出面板） ---------- */
 .admin .drawer-mask {
   position: fixed;

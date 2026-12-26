@@ -131,7 +131,7 @@ export interface AdminUserDetail {
 }
 export type ReviewApproveAction = 'final_approve' | 'next';
 export type ReviewRejectAction = 'final_reject' | 'next';
-export type ReviewThinking = 'off' | 'low' | 'medium' | 'high';
+export type ReviewThinking = 'off' | 'none' | 'low' | 'medium' | 'high';
 export type ReviewStrictness = 'loose' | 'standard' | 'strict' | 'custom';
 export type RecordStatusFilter = 'all' | 'pending' | 'approved' | 'rejected' | 'cancelled';
 export type StageFilter = 'all' | 'ai' | 'human';
@@ -143,13 +143,48 @@ export interface ReviewFlowCfg {
   human: { on_approve: ReviewApproveAction; on_reject: ReviewRejectAction };
 }
 
-export interface ReviewAiCfg {
+export interface ReviewAiModel {
+  id: string;
+  name: string;
+  /** guard = qwen3guard 类护栏小模型（只投反对票）；judge = OpenAI 兼容评审模型 */
+  type: 'guard' | 'judge';
   base_url: string;
+  /** '' / '__KEEP__' = 保留；'__CLEAR__' = 清空；其他 = 新值（后端语义） */
   api_key: string;
   model: string;
-  thinking: ReviewThinking;
-  temperature: number;
+  thinking?: ReviewThinking;
+  temperature?: number;
   timeout_seconds: number;
-  strictness: ReviewStrictness;
-  custom_prompt: string;
+  strictness?: ReviewStrictness;
+  custom_prompt?: string;
+}
+
+export type ReviewOrchMode = 'first' | 'all' | 'majority';
+export type ReviewOrchOnError = 'abstain' | 'reject';
+
+export interface ReviewAiCfg {
+  models: ReviewAiModel[];
+  orchestration: { mode: ReviewOrchMode; on_error: ReviewOrchOnError };
+}
+
+/** ai-test 出参里的单模型执行明细 */
+export interface AiTestModelDetail {
+  name: string | null;
+  model: string | null;
+  type: 'guard' | 'judge' | null;
+  status: 'ok' | 'error' | 'skipped' | null;
+  verdict: 'approve' | 'reject' | null;
+  reason: string | null;
+  safety: string | null;
+  categories: string | null;
+  error: string | null;
+}
+
+export interface AiTestResult {
+  verdict: 'approve' | 'reject';
+  reason: string;
+  confidence: number;
+  model: string;
+  mode?: ReviewOrchMode;
+  models?: AiTestModelDetail[];
 }

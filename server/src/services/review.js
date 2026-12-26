@@ -12,7 +12,7 @@
 
 import { pool } from '../db.js';
 import { getSetting, DEFAULTS } from './settings.js';
-import { runAIReview } from './ai-review.js';
+import { runReviewPipeline } from './ai-review.js';
 import { notifyUser, notifyReviewersNewTask, articleUrl } from './notify.js';
 
 /** 业务错误：带 HTTP 状态码，路由层直接回给前端 */
@@ -163,23 +163,88 @@ export async function getFlowConfig() {
   return fallback;
 }
 
-/** 读取 AI 审核配置；缺项回退内置默认 */
-export async function getAIConfig() {
-  const d = parseJsonObject(DEFAULTS.review_ai) || {};
-  const stored = parseJsonObject(await getSetting('review_ai')) || {};
-  const num = (v, fallback) => {
+/** 归一化单条模型配置（v2）：type 缺省 judge，数值缺夹限，id 缺省补齐 */
+function normalizeAIModel(entry, idx) {
+  const type = entry?.type === 'guard' ? 'guard' : 'judge';
+  const num = (v, fallback, min, max) => {
     const n = Number(v);
-    return Number.isFinite(n) ? n : fallback;
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
   };
   return {
-    base_url: String(stored.base_url ?? d.base_url ?? ''),
-    api_key: String(stored.api_key ?? d.api_key ?? ''),
-    model: String(stored.model ?? d.model ?? ''),
-    thinking: String(stored.thinking ?? d.thinking ?? 'off'),
-    temperature: num(stored.temperature, num(d.temperature, 0.2)),
-    timeout_seconds: num(stored.timeout_seconds, num(d.timeout_seconds, 60)),
-    strictness: String(stored.strictness ?? d.strictness ?? 'standard'),
-    custom_prompt: String(stored.custom_prompt ?? d.custom_prompt ?? ''),
+    id: String(entry?.id ?? '').trim() || `m${idx + 1}`,
+    name: String(entry?.name ?? '').trim(),
+    type,
+    base_url: String(entry?.base_url ?? '').trim(),
+    api_key: String(entry?.api_key ?? ''),
+    model: String(entry?.model ?? '').trim(),
+    thinking: type === 'judge' ? String(entry?.thinking ?? 'off') : undefined,
+    temperature: type === 'judge' ? num(entry?.temperature, 0.2, 0, 2) : undefined,
+    timeout_seconds: Math.round(num(entry?.timeout_seconds, 60, 5, 300)),
+    strictness: type === 'judge' ? String(entry?.strictness ?? 'standard') : undefined,
+    custom_prompt: type === 'judge' ? String(entry?.custom_prompt ?? '') : undefined,
+  };
+}
+
+/**
+ * 读取 AI 审核配置（v2 多模型 + 编排）；旧 v1 单模型配置自动迁移：
+ * - v1.guard_enabled + guard_model → 前插一条 guard 模型
+ * - v1 主模型 → judge 模型（沿用原参数）
+ * - 编排回退 first（护栏先行、主审定案，与旧双车道行为一致）
+ */
+export async function getAIConfig() {
+  const stored = parseJsonObject(await getSetting('review_ai')) || {};
+  let models;
+  let orchestration;
+  if (Array.isArray(stored.models)) {
+    // v2：后台已迁移，逐项归一
+    models = (stored.models || []).map((m, i) => normalizeAIModel(m, i));
+    orchestration = stored.orchestration ?? {};
+  } else {
+    // v1 → v2 迁移（读时进行，下一次保存即落库为 v2）
+    models = [];
+    if (stored.guard_enabled) {
+      models.push(
+        normalizeAIModel(
+          {
+            id: 'guard',
+            name: '内容安全护栏',
+            type: 'guard',
+            base_url: String(stored.base_url ?? ''),
+            model: String(stored.guard_model ?? '') || 'qwen3guard-0.6b',
+            timeout_seconds: 60,
+          },
+          0
+        )
+      );
+    }
+    const main = String(stored.model ?? '').trim();
+    if (main) {
+      models.push(
+        normalizeAIModel(
+          {
+            id: 'main',
+            type: 'judge',
+            base_url: String(stored.base_url ?? ''),
+            api_key: String(stored.api_key ?? ''),
+            model: main,
+            thinking: stored.thinking,
+            temperature: stored.temperature,
+            timeout_seconds: stored.timeout_seconds,
+            strictness: stored.strictness,
+            custom_prompt: stored.custom_prompt,
+          },
+          models.length
+        )
+      );
+    }
+    orchestration = { mode: 'first', on_error: 'abstain' };
+  }
+  const mode = ['first', 'all', 'majority'].includes(orchestration.mode) ? orchestration.mode : 'first';
+  const on_error = ['abstain', 'reject'].includes(orchestration.on_error) ? orchestration.on_error : 'abstain';
+  // 过滤掉没填全的模型（未配置时 models 为空数组，编排引擎会地出「未配置」）
+  return {
+    models: models.filter((m) => m.base_url && m.model),
+    orchestration: { mode, on_error },
   };
 }
 
@@ -532,7 +597,8 @@ export async function submitForReview({ articleId, authorId, title, summary, con
 
 /**
  * 推进一条待审记录（按当前阶段处理）。
- * - ai 阶段：跑 AI 初审；成功按配置进下一阶段或终审，失败记 ai_error
+ * - ai 阶段：跑多模型审核管线（护栏/主审/多模型编排，见 ai-review.js），
+ *   成功按配置进下一阶段或终审，失败记 ai_error
  *   （流程含人工阶段则直接转人工，否则留在 ai 阶段等重试）
  * - human 阶段：等待人工处理，这里不做任何事
  */
@@ -547,9 +613,10 @@ export async function processRecord(recordId) {
   const acts = applyFinalRule(flow, stages.length ? stages : flow.stages);
   const cfg = await getAIConfig();
 
+  // 多模型审核管线：护栏短路 / 多数决 / 一票否决等编排均在引擎内完成。
   let result;
   try {
-    result = await runAIReview(cfg, {
+    result = await runReviewPipeline(cfg, {
       title: record.title,
       summary: record.summary,
       content: record.content,

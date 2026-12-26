@@ -14,7 +14,7 @@ import {
   ReviewError,
   cancelPendingByArticle,
 } from '../services/review.js';
-import { runAIReview } from '../services/ai-review.js';
+import { runReviewPipeline } from '../services/ai-review.js';
 import { sendTestEmail } from '../services/mailer.js';
 import { getUserPasskeys } from '../services/passkey.js';
 import { setReviewerNotifyPrefs, reviewerNotifyOf } from '../services/notify.js';
@@ -60,7 +60,14 @@ function maskReviewAi(raw) {
   try {
     const obj = JSON.parse(String(raw ?? ''));
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return String(raw ?? '');
-    obj.api_key = obj.api_key ? '__KEEP__' : '';
+    if (Array.isArray(obj.models)) {
+      // v2：逐个模型脱敏 api_key（__KEEP__ = 已配置）
+      for (const m of obj.models) {
+        if (m && typeof m === 'object' && !Array.isArray(m)) m.api_key = m.api_key ? '__KEEP__' : '';
+      }
+    } else {
+      obj.api_key = obj.api_key ? '__KEEP__' : '';
+    }
     return JSON.stringify(obj);
   } catch {
     return String(raw ?? '');
@@ -392,7 +399,7 @@ adminRouter.put('/settings', adminRequired, async (req, res, next) => {
       }
       body.review_flow = JSON.stringify(flow);
     }
-    /* ---- AI 审核配置：逐项校验 + api_key 语义（''=保留 / __CLEAR__=清空 / 其他=新值） ---- */
+    /* ---- AI 审核配置（v2 多模型 + 编排）：逐模型校验 + api_key 语义 ---- */
     if (body.review_ai !== undefined) {
       let rawAi;
       try {
@@ -403,55 +410,88 @@ adminRouter.put('/settings', adminRequired, async (req, res, next) => {
       if (!rawAi || typeof rawAi !== 'object' || Array.isArray(rawAi)) {
         return res.status(400).json(badRequest('AI 审核配置无效: 需要 JSON 对象'));
       }
+      if (!Array.isArray(rawAi.models) || rawAi.models.length < 1 || rawAi.models.length > 5) {
+        return res.status(400).json(badRequest('AI 审核配置无效: models 需为 1-5 个模型的数组'));
+      }
       const cur = await getAIConfig();
-      const base_url = rawAi.base_url !== undefined ? String(rawAi.base_url ?? '').trim() : cur.base_url;
-      if (base_url && !/^https?:\/\//i.test(base_url)) {
-        return res.status(400).json(badRequest('AI 审核配置无效: 接口地址必须以 http(s):// 开头'));
-      }
-      const model = rawAi.model !== undefined ? String(rawAi.model ?? '').trim() : cur.model;
-      if (model.length > 100) {
-        return res.status(400).json(badRequest('AI 审核配置无效: 模型名最长 100 字'));
-      }
-      const thinking = rawAi.thinking !== undefined ? String(rawAi.thinking ?? 'off') : cur.thinking;
-      if (!['off', 'low', 'medium', 'high'].includes(thinking)) {
-        return res.status(400).json(badRequest('AI 审核配置无效: thinking 仅支持 off / low / medium / high'));
-      }
-      const temperature = rawAi.temperature !== undefined ? Number(rawAi.temperature) : cur.temperature;
-      if (!Number.isFinite(temperature) || temperature < 0 || temperature > 2) {
-        return res.status(400).json(badRequest('AI 审核配置无效: temperature 需为 0-2 之间的数值'));
-      }
-      const timeout_seconds = rawAi.timeout_seconds !== undefined ? Number(rawAi.timeout_seconds) : cur.timeout_seconds;
-      if (!Number.isInteger(timeout_seconds) || timeout_seconds < 5 || timeout_seconds > 300) {
-        return res.status(400).json(badRequest('AI 审核配置无效: timeout_seconds 需为 5-300 之间的整数'));
-      }
-      const strictness = rawAi.strictness !== undefined ? String(rawAi.strictness ?? 'standard') : cur.strictness;
-      if (!['loose', 'standard', 'strict', 'custom'].includes(strictness)) {
-        return res.status(400).json(badRequest('AI 审核配置无效: strictness 仅支持 loose / standard / strict / custom'));
-      }
-      const custom_prompt = rawAi.custom_prompt !== undefined ? String(rawAi.custom_prompt ?? '') : cur.custom_prompt;
-      if (custom_prompt.length > 5000) {
-        return res.status(400).json(badRequest('AI 审核配置无效: 自定义提示词最长 5000 字'));
-      }
-      let api_key = cur.api_key;
-      if (rawAi.api_key !== undefined) {
-        const k = String(rawAi.api_key ?? '');
-        if (k === '' || k === '__KEEP__') api_key = cur.api_key; // 保留原值（GET 回传的就是 '__KEEP__'）
-        else if (k === '__CLEAR__') api_key = ''; // 清空
-        else {
-          if (k.length > 200) return res.status(400).json(badRequest('AI 审核配置无效: API Key 最长 200 字'));
-          api_key = k; // 新值
+      const curById = new Map(cur.models.map((m) => [m.id, m]));
+      const seenIds = new Set();
+      const models = [];
+      for (let i = 0; i < rawAi.models.length; i++) {
+        const rm = rawAi.models[i];
+        if (!rm || typeof rm !== 'object' || Array.isArray(rm)) {
+          return res.status(400).json(badRequest(`AI 审核配置无效: 第 ${i + 1} 个模型不是对象`));
+        }
+        const type = rm.type === 'guard' ? 'guard' : 'judge';
+        const id = String(rm.id ?? '').trim() || `m${i + 1}`;
+        if (id.length > 40 || seenIds.has(id)) {
+          return res.status(400).json(badRequest(`AI 审核配置无效: 模型 id 需唯一且最长 40 字`));
+        }
+        seenIds.add(id);
+        const name = String(rm.name ?? '').trim();
+        if (name.length > 50) {
+          return res.status(400).json(badRequest(`AI 审核配置无效: 模型「${id}」名称最长 50 字`));
+        }
+        const base_url = String(rm.base_url ?? '').trim();
+        if (!/^https?:\/\//i.test(base_url)) {
+          return res.status(400).json(badRequest(`AI 审核配置无效: 模型「${id}」接口地址必须以 http(s):// 开头`));
+        }
+        const model = String(rm.model ?? '').trim();
+        if (!model || model.length > 100) {
+          return res.status(400).json(badRequest(`AI 审核配置无效: 模型「${id}」模型名需 1-100 字`));
+        }
+        const timeout_seconds = rm.timeout_seconds !== undefined ? Number(rm.timeout_seconds) : 60;
+        if (!Number.isInteger(timeout_seconds) || timeout_seconds < 5 || timeout_seconds > 300) {
+          return res.status(400).json(badRequest(`AI 审核配置无效: 模型「${id}」timeout_seconds 需为 5-300 之间的整数`));
+        }
+        // api_key 哨兵语义：'' / '__KEEP__' = 保留当前值；'__CLEAR__' = 清空；其他 = 新值
+        let api_key = curById.get(id)?.api_key ?? '';
+        if (rm.api_key !== undefined) {
+          const k = String(rm.api_key ?? '');
+          if (k === '' || k === '__KEEP__') api_key = curById.get(id)?.api_key ?? '';
+          else if (k === '__CLEAR__') api_key = '';
+          else {
+            if (k.length > 200) return res.status(400).json(badRequest(`AI 审核配置无效: 模型「${id}」API Key 最长 200 字`));
+            api_key = k;
+          }
+        }
+        if (type === 'judge') {
+          const thinking = String(rm.thinking ?? 'off');
+          if (!['off', 'none', 'low', 'medium', 'high'].includes(thinking)) {
+            return res.status(400).json(badRequest(`AI 审核配置无效: 模型「${id}」thinking 仅支持 off / none / low / medium / high`));
+          }
+          const temperature = rm.temperature !== undefined ? Number(rm.temperature) : 0.2;
+          if (!Number.isFinite(temperature) || temperature < 0 || temperature > 2) {
+            return res.status(400).json(badRequest(`AI 审核配置无效: 模型「${id}」temperature 需为 0-2 之间的数值`));
+          }
+          const strictness = String(rm.strictness ?? 'standard');
+          if (!['loose', 'standard', 'strict', 'custom'].includes(strictness)) {
+            return res.status(400).json(badRequest(`AI 审核配置无效: 模型「${id}」strictness 仅支持 loose / standard / strict / custom`));
+          }
+          const custom_prompt = String(rm.custom_prompt ?? '');
+          if (custom_prompt.length > 5000) {
+            return res.status(400).json(badRequest(`AI 审核配置无效: 模型「${id}」自定义提示词最长 5000 字`));
+          }
+          models.push({ id, name, type, base_url, api_key, model, thinking, temperature, timeout_seconds, strictness, custom_prompt });
+        } else {
+          // 护栏模型：只保留接口/模型/超时（think:false 与 keep_alive:0 由引擎固定）
+          models.push({ id, name, type, base_url, api_key: '', model, timeout_seconds });
         }
       }
-      body.review_ai = JSON.stringify({
-        base_url,
-        api_key,
-        model,
-        thinking,
-        temperature,
-        timeout_seconds,
-        strictness,
-        custom_prompt,
-      });
+      // 至少一个 judge（纯护栏无法给出 approve 结论）
+      if (!models.some((m) => m.type === 'judge')) {
+        return res.status(400).json(badRequest('AI 审核配置无效: 至少需要一个评审模型（judge），纯护栏模型无法放行文章'));
+      }
+      const rawOrch = rawAi.orchestration ?? {};
+      const mode = String(rawOrch.mode ?? 'first');
+      if (!['first', 'all', 'majority'].includes(mode)) {
+        return res.status(400).json(badRequest('AI 审核配置无效: orchestration.mode 仅支持 first / all / majority'));
+      }
+      const on_error = String(rawOrch.on_error ?? 'abstain');
+      if (!['abstain', 'reject'].includes(on_error)) {
+        return res.status(400).json(badRequest('AI 审核配置无效: orchestration.on_error 仅支持 abstain / reject'));
+      }
+      body.review_ai = JSON.stringify({ models, orchestration: { mode, on_error } });
     }
     // 密钥：'__KEEP__' 与空串都表示「不修改」，'__CLEAR__' 才是清空
     for (const key of ['smtp_pass', 'recaptcha_secret_key']) {
@@ -1064,16 +1104,29 @@ adminRouter.post('/review/ai-test', adminRequired, async (req, res, next) => {
       return res.status(400).json(badRequest('正文长度需在 1-50000 字之间'));
     }
     const cfg = await getAIConfig();
-    if (!cfg.api_key || !cfg.base_url || !cfg.model) {
-      return res.status(400).json(badRequest('AI 审核未配置：请先填写接口地址、密钥与模型'));
+    if (!cfg.models.length) {
+      return res.status(400).json(badRequest('AI 审核未配置：请先在「AI 审核配置」里添加模型'));
     }
     try {
-      const result = await runAIReview(cfg, { title, summary: '', content });
+      // 与正式审核流程完全一致：跑多模型编排管线
+      const result = await runReviewPipeline(cfg, { title, summary: '', content });
       res.json({
         verdict: result.verdict,
         reason: result.reason,
         confidence: result.confidence,
-        model: cfg.model,
+        model: result.model,
+        mode: cfg.orchestration.mode,
+        models: (result.raw?.models ?? []).map((d) => ({
+          name: d.name,
+          model: d.model,
+          type: d.type,
+          status: d.status,
+          verdict: d.verdict ?? null,
+          reason: d.reason ?? null,
+          safety: d.safety ?? null,
+          categories: d.categories ?? null,
+          error: d.error ?? null,
+        })),
       });
     } catch (e) {
       return res.status(400).json(badRequest(`AI 调用失败：${String(e?.message || e)}`));
